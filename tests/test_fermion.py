@@ -60,7 +60,9 @@ def test_every_fixture_is_written_back_byte_for_byte(name: str) -> None:
 @pytest.mark.skipif(not JAVA_FIXTURES.is_dir(), reason="gluonify-plasma is not checked out next to this repository")
 def test_the_fixtures_are_those_of_the_java_sdk() -> None:
     java = sorted(p.name for p in JAVA_FIXTURES.glob("*.json"))
-    assert java == sorted(p.name for p in FIXTURES.glob("*.json"))
+    # Round 68 contract fixtures: written here from the plan's text, the Java twins land with gluonify-plasma's round68 lane.
+    pending = {"command-task-id.json", "done-execution-id.json", "error-execution-id.json"}
+    assert sorted(set(p.name for p in FIXTURES.glob("*.json")) - pending) == sorted(set(java) - pending)
     for name in java:
         assert (FIXTURES / name).read_bytes() == (JAVA_FIXTURES / name).read_bytes(), name
 
@@ -74,6 +76,53 @@ def test_done_and_cancel_carry_their_fields() -> None:
     assert cancel.resumable
     assert cancel.step_id == "Task_Run"
     assert to_json(Done("c", None, "w", None)) == '{"t":"done","correlationId":"c","workflow":"w","payload":{}}'  # type: ignore[arg-type]
+
+
+TASK_ID = "5f0c9a52-3d7e-4b1e-9a43-2b8c1d0e7f61"
+EXECUTION_ID = "0b6f2c1e-8d44-4c7a-b1f9-6a2e5d3c9b80"
+
+
+def test_command_task_id_is_read_and_written() -> None:
+    command = from_json((FIXTURES / "command-task-id.json").read_text())
+    assert isinstance(command, Command)
+    assert command.task_id == TASK_ID
+    assert command.step_id == "Task_Run"
+
+
+def test_command_without_task_id_reads_none_and_writes_none_out() -> None:
+    command = from_json((FIXTURES / "command.json").read_text())
+    assert isinstance(command, Command)
+    assert command.task_id is None
+    assert "taskId" not in to_json(command)
+    assert Command("c", None, RUN).task_id is None
+
+
+def test_task_context_exposes_the_task_id() -> None:
+    async def send(_msg: fermion.FermionMsg) -> None:
+        return None
+
+    assert TaskContext(Command("c", "g", RUN, {}, "S", TASK_ID), send).task_id == TASK_ID
+    assert TaskContext(Command("c", "g", RUN), send).task_id is None
+
+
+def test_done_and_error_execution_id_are_read_and_written() -> None:
+    done = from_json((FIXTURES / "done-execution-id.json").read_text())
+    error = from_json((FIXTURES / "error-execution-id.json").read_text())
+    assert isinstance(done, Done)
+    assert isinstance(error, Error)
+    assert done.execution_id == EXECUTION_ID
+    assert error.execution_id == EXECUTION_ID
+
+
+def test_done_and_error_without_execution_id_read_none_and_write_none_out() -> None:
+    done = from_json((FIXTURES / "done.json").read_text())
+    error = from_json((FIXTURES / "error.json").read_text())
+    assert isinstance(done, Done)
+    assert isinstance(error, Error)
+    assert done.execution_id is None
+    assert error.execution_id is None
+    assert "executionId" not in to_json(done)
+    assert "executionId" not in to_json(error)
 
 
 def test_empty_values_are_left_out_like_jackson() -> None:

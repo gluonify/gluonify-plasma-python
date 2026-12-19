@@ -370,7 +370,13 @@ class Start(_Record):
 
 @dataclass(frozen=True, slots=True)
 class Command(_Record):
-    """Order to run a task (fermion -> node): ``action`` is the skill, ``step_id`` the BPMN node."""
+    """Order to run a task (fermion -> node): ``action`` is the skill, ``step_id`` the BPMN node.
+
+    ``task_id`` is an opaque id of one entry of the engine into a step: it is the same on every resend of that entry
+    (result deadline, reconnection, redispatch, automatic retry) and new when the engine enters the step again (loop
+    iteration, fork branch, ``resumeFailed``). ``None`` from a fermion that does not send it. The pair
+    ``(correlation_id, step_id)`` is **not** an idempotency key: a loop repeats it.
+    """
 
     T: ClassVar[str] = "command"
     correlation_id: str
@@ -378,6 +384,7 @@ class Command(_Record):
     action: str
     payload: dict[str, Any] = field(default_factory=dict)
     step_id: str | None = None
+    task_id: str | None = None
 
     def __post_init__(self) -> None:
         _payload(self)
@@ -460,6 +467,8 @@ class Done(_Record):
     global_transaction_id: str | None
     workflow: str
     payload: dict[str, Any] = field(default_factory=dict)
+    execution_id: str | None = None
+    """Minted by fermion at each start or resume of the execution; ``None`` from an older fermion."""
 
     def __post_init__(self) -> None:
         _payload(self)
@@ -484,6 +493,8 @@ class Error(_Record):
     T: ClassVar[str] = "error"
     correlation_id: str | None = None
     message: str | None = None
+    execution_id: str | None = None
+    """Minted by fermion at each start or resume of the execution; ``None`` from an older fermion."""
 
 
 FermionMsg = Auth | Hello | Start | Command | Result | Progress | Done | Cancel | Error
@@ -545,6 +556,11 @@ class TaskContext:
     @property
     def payload(self) -> dict[str, Any]:
         return self.command.payload
+
+    @property
+    def task_id(self) -> str | None:
+        """Id of this entry into the step (stable across resends, new for a loop iteration); ``None`` when fermion sends none."""
+        return self.command.task_id
 
     async def progress(self, data: Mapping[str, Any]) -> None:
         """Sends a structured progress event (phase, tool call, cost so far; never a secret). An empty event is not sent."""
