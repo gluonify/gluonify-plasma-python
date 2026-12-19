@@ -60,9 +60,7 @@ def test_every_fixture_is_written_back_byte_for_byte(name: str) -> None:
 @pytest.mark.skipif(not JAVA_FIXTURES.is_dir(), reason="gluonify-plasma is not checked out next to this repository")
 def test_the_fixtures_are_those_of_the_java_sdk() -> None:
     java = sorted(p.name for p in JAVA_FIXTURES.glob("*.json"))
-    # Round 68 contract fixtures: written here from the plan's text, the Java twins land with gluonify-plasma's round68 lane.
-    pending = {"command-task-id.json", "done-execution-id.json", "error-execution-id.json"}
-    assert sorted(set(p.name for p in FIXTURES.glob("*.json")) - pending) == sorted(set(java) - pending)
+    assert sorted(p.name for p in FIXTURES.glob("*.json")) == java
     for name in java:
         assert (FIXTURES / name).read_bytes() == (JAVA_FIXTURES / name).read_bytes(), name
 
