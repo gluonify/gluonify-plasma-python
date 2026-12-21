@@ -370,6 +370,60 @@ class FakeFermion:
         await self.connection.close()
 
 
+class Link:
+    """An in-memory connection handed to :class:`FermionNode` by a connector: records the frames the node sends, yields those the
+    test pushes; a send whose frame ``stalls`` returns true for never completes until the link is closed (a peer that stopped
+    reading)."""
+
+    def __init__(self, stalls: Callable[[Any], bool] = lambda _frame: False) -> None:
+        self.sent: list[Any] = []
+        self.inbox: asyncio.Queue[str] = asyncio.Queue()
+        self.closed = asyncio.Event()
+        self.stalls = stalls
+
+    async def send(self, message: str) -> None:
+        frame = from_json(message)
+        if not self.closed.is_set() and self.stalls(frame):
+            await self.closed.wait()
+        if self.closed.is_set():
+            raise ConnectionError("closed")
+        self.sent.append(frame)
+
+    async def close(self) -> None:
+        self.closed.set()
+
+    async def __aenter__(self) -> Link:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    def __aiter__(self) -> Link:
+        return self
+
+    async def __anext__(self) -> str:
+        get = asyncio.ensure_future(self.inbox.get())
+        closed = asyncio.ensure_future(self.closed.wait())
+        done, pending = await asyncio.wait({get, closed}, return_when=asyncio.FIRST_COMPLETED)
+        for wait in pending:
+            wait.cancel()
+        if get in done:
+            return get.result()
+        raise StopAsyncIteration
+
+
+def links(*opened: Link) -> Callable[[str], Link]:
+    """A connector that hands out ``opened`` in turn, then refuses."""
+    queue = list(opened)
+
+    def connect(_url: str) -> Link:
+        if not queue:
+            raise ConnectionError("refused")
+        return queue.pop(0)
+
+    return connect
+
+
 async def until(condition: Callable[[], bool], what: str) -> None:
     for _ in range(400):
         if condition():
@@ -446,8 +500,7 @@ async def running(
             handlers,
             capacity=NodeCapacity.of({"heavy": 1}, ["23:30-07:00"]),
             open_api_url="http://agent/q/openapi",
-            reconnect_interval=0.05,
-            **options,
+            **{"reconnect_interval": 0.05, **options},
         )
         task = asyncio.create_task(node.run())
         try:
@@ -628,30 +681,10 @@ def test_a_task_that_outlives_its_connection_delivers_on_the_next_one() -> None:
             await until(lambda: server.sessions > sessions, "reconnected")
             await until(lambda: bool(server.of(Result)), "the result on the new connection")
             assert server.of(Result)[0].payload == {"text": "done"}
-            assert [p.data for p in server.of(Progress)] == [{"phase": "read"}, {"phase": "write"}]
+            assert [p.data for p in server.of(Progress)] == [{"phase": "read"}], "an event sent while disconnected is dropped"
             assert node.outbox_count == 0
 
     play(scenario)
-
-    async def outage() -> None:
-        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", queue_size=2)
-        command = Command("c", None, RUN)
-
-        class Broken:
-            async def send(self, message: str) -> None:
-                raise ConnectionError("gone")
-
-        node._ws = Broken()
-        await node._deliver(Progress.of(command, None, {"phase": "a"}))
-        node._ws = None
-        await node._deliver(Result.ok(command, {}))
-        await node._deliver(Result.ok(command, {"n": 2}))
-        assert node.outbox_count == 2, "a full outbox drops its oldest progress first"
-        assert all(isinstance(m, Result) for m in node._outbox)
-        await node._deliver(Result.ok(command, {"n": 3}))
-        assert [m.payload for m in node._outbox] == [{"n": 2}, {"n": 3}]
-
-    play(outage)
 
 
 def test_queued_starts_are_replayed_after_auth_and_hello() -> None:
@@ -906,14 +939,94 @@ def test_the_end_of_a_task_removes_only_its_own_registration() -> None:
         entries = Entries()
         async with running(server, [entries], heartbeat_interval=0):
             await until(lambda: len(server.frames) >= 2, "hello")
-            await server.send(entry("c2", "3", "t-3"))
+            # without a task_id (an older fermion) a second command of the step cannot be told from a new entry: both run
+            await server.send(entry("c2", "3", None))
             await until(lambda: entries.started == ["3"], "first delivery")
-            await server.send(entry("c2", "4", "t-3"))  # the same entry delivered again: its registration replaces the first
+            await server.send(entry("c2", "4", None))  # its registration replaces the first
             await until(lambda: entries.started == ["3", "4"], "second delivery")
             entries.gate("3").set()
             await until(lambda: bool(server.of(Result)), "the first delivery ends")
-            await server.send(Cancel("c2", "Task_S", "ENTRY", "deleted", False, "t-3"))
-            assert (await answer(server, "stopped 4")).task_id == "t-3"
+            await server.send(Cancel("c2", "Task_S", "ENTRY", "deleted", False))
+            assert (await answer(server, "stopped 4")).task_id is None
+
+    play(scenario)
+
+
+def beats(server: FakeFermion, task_id: str) -> int:
+    """The heartbeats (``progress`` without data) of an entry fermion received."""
+    return sum(p.task_id == task_id and p.data is None for p in server.of(Progress))
+
+
+def test_a_command_resent_for_an_entry_running_here_is_answered_by_one_heartbeat_and_runs_once() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0):
+            await until(lambda: len(server.frames) >= 2, "hello")
+            await server.send(entry("c6", "1", "t-1"))
+            await until(lambda: entries.started == ["1"], "the entry runs")
+            await server.send(entry("c6", "2", "t-1"))  # fermion sends the same entry again (a reconnection, a deadline)
+            await until(lambda: beats(server, "t-1") == 1, "one heartbeat answers the resend")
+            await asyncio.sleep(0.05)
+            assert entries.started == ["1"], "the handler is not run a second time"
+            entries.gate("1").set()
+            await until(lambda: bool(server.of(Result)), "the result")
+            await asyncio.sleep(0.05)
+            assert [(r.task_id, r.payload) for r in server.of(Result)] == [("t-1", {"n": "1"})]
+
+    play(scenario)
+
+
+def test_a_command_resent_for_an_entry_that_succeeded_here_is_answered_with_the_same_result() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0):
+            await until(lambda: len(server.frames) >= 2, "hello")
+            entries.gate("1").set()
+            await server.send(entry("c7", "1", "t-1"))
+            await until(lambda: len(server.of(Result)) == 1, "the first result")
+            await server.send(entry("c7", "1", "t-1"))  # the result was lost with its connection, fermion sends the entry again
+            await until(lambda: len(server.of(Result)) == 2, "the answer")
+            first, again = server.of(Result)
+            assert to_json(again) == to_json(first), "the same frame"
+            assert entries.started == ["1"], "the handler did not run again"
+
+    play(scenario)
+
+
+def test_a_retry_of_a_failed_entry_and_an_unknown_entry_run() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0):
+            await until(lambda: len(server.frames) >= 2, "hello")
+            await server.send(entry("c8", "1", "t-1"))
+            await until(lambda: entries.started == ["1"], "the entry runs")
+            await server.send(Cancel("c8", "Task_S", "ENTRY", "deleted", False, "t-1"))
+            await answer(server, "stopped 1")  # a failure: never remembered
+            entries.gate("1").set()
+            await server.send(entry("c8", "1", "t-1"))  # fermion retries a failure under the same task_id
+            await until(lambda: any(r.success for r in server.of(Result)), "the retry runs and succeeds")
+            assert entries.started == ["1", "1"]
+            entries.gate("2").set()
+            await server.send(entry("c8", "2", "t-2"))
+            await until(lambda: entries.started == ["1", "1", "2"], "an unknown entry runs")
+
+    play(scenario)
+
+
+def test_a_failed_task_leaves_the_running_set_before_its_result_goes_out() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", [Fail()], heartbeat_interval=0)
+        seen: list[bool] = []
+
+        async def deliver(result: Result) -> None:
+            seen.append(any(entry[1].command.task_id == "t-1" for entry in node._running.values()))
+
+        node._deliver = deliver  # type: ignore[method-assign]
+        await node._execute(Command("c", None, "FAIL", {}, "Task_F", "t-1"))
+        assert seen == [False], "a retry that follows the failure at once must find the entry free"
 
     play(scenario)
 
@@ -938,5 +1051,333 @@ def test_a_cancel_finds_a_task_started_without_an_entry_and_an_entry_by_its_step
             assert (await answer(server, "stopped 6")).task_id == "t-6"
             await server.send(Cancel("c5", None, "ENTRY", "deleted", False))
             assert (await answer(server, "stopped 7")).task_id == "t-7"
+
+    play(scenario)
+
+
+def test_heartbeats_are_not_queued_during_an_outage() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0.01, reconnect_interval=0.3) as node:
+            await until(lambda: node.connected, "connected")
+            await server.send(entry("c9", "1", "t-1"))
+            await until(lambda: beats(server, "t-1") >= 1, "the task beats")
+            await server.cut()
+            await until(lambda: not node.connected, "disconnected")
+            await asyncio.sleep(0.1)  # ten heartbeat periods without a connection
+            assert node.outbox_count == 0, "a heartbeat is never queued: one per running task follows the next hello"
+            entries.gate("1").set()
+
+    play(scenario)
+
+
+def test_after_each_hello_the_queued_results_then_the_queued_starts_then_one_heartbeat_per_running_task() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0, reconnect_interval=0.3) as node:
+            await until(lambda: node.connected, "connected")
+            await server.send(entry("c10", "1", "t-1"))
+            await server.send(entry("c11", "2", "t-2"))
+            await until(lambda: len(entries.started) == 2, "both run")
+            await server.cut()
+            await until(lambda: not node.connected, "disconnected")
+            entries.gate("1").set()  # ends during the outage: its result waits
+            await until(lambda: node.outbox_count == 1, "the result waits")
+            await node.start_workflow("w", "s1")
+            await until(lambda: server.sessions == 2 and len(server.frames) >= 7, "the second session")
+            second = server.frames[max(i for i, f in enumerate(server.frames) if isinstance(f, Hello)) + 1 :]
+            assert [type(f).__name__ for f in second] == ["Result", "Start", "Progress"]
+            assert (second[0].task_id, second[2].task_id, second[2].data) == ("t-1", "t-2", None)
+            entries.gate("2").set()
+
+    play(scenario)
+
+
+def test_a_cancel_drops_the_waiting_result_of_its_task_and_is_acknowledged() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        link = Link()
+        await node._deliver(Result.ok(entry("c", "1", "t-1"), {"n": 1}))
+        await node._deliver(Result.ok(entry("c", "2", None, "Task_T"), {"n": 2}))
+        await node._deliver(Result.ok(entry("c", "3", "t-3"), {"n": 3}))
+        assert node.outbox_count == 3
+        await node._cancel(Cancel("c", "Task_S", "ENTRY", "deleted", False, "t-1"), link)
+        await node._cancel(Cancel("c", "Task_T", "ENTRY", "deleted", False), link)
+        assert node.outbox_count == 1, "the result of t-3 still waits"
+        assert [(r.error_kind, r.task_id) for r in link.sent] == [(INTERRUPTED, "t-1"), (INTERRUPTED, None)]
+
+    play(scenario)
+
+
+def test_the_waiting_results_are_bounded_in_count_and_bytes_and_the_oldest_is_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    def result(n: int, text: str = "") -> Result:
+        return Result.ok(entry("c", str(n), f"t-{n}"), {"secret-payload": text})
+
+    async def scenario() -> None:
+        size = len(to_json(result(1)).encode())
+        node = FermionNode(
+            "http://127.0.0.1:9", "a", "0", lambda: "t", queue_size=1, result_queue_size=3, result_queue_bytes=3 * size
+        )
+        for n in range(1, 5):
+            await node._deliver(result(n))
+        assert (node.queued_result_count, node.dropped_result_count) == (3, 1), "queue_size bounds the starts only"
+        assert [q.task_id for q in node._results._waiting._entries] == ["t-2", "t-3", "t-4"]
+        await node._deliver(result(5, "é"))  # two bytes more in UTF-8: past the byte bound, the oldest goes
+        assert [q.task_id for q in node._results._waiting._entries] == ["t-4", "t-5"]
+        await node._deliver(result(6, "x" * 4 * size))  # larger than the bound on its own: dropped at once
+        assert [q.task_id for q in node._results._waiting._entries] == ["t-4", "t-5"]
+        assert node.dropped_result_count == 4
+        assert node.outbox_count == node.queued_result_count == 2
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    dropped = [r.getMessage() for r in caplog.records if "result-dropped" in r.getMessage()]
+    assert len(dropped) == 4
+    assert dropped[0] == (
+        "fermion-node=result-dropped correlationId=c step=Task_S taskId=t-1 dropped=1:"
+        " fermion sends the task again, which runs again"
+    )
+    assert not any("secret-payload" in r.getMessage() or "xxxx" in r.getMessage() for r in caplog.records), "ids only"
+
+
+def test_the_result_queue_defaults_follow_the_java_client() -> None:
+    node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+    assert (node._results._max_count, node._results._max_bytes) == (100, 16 * 1024 * 1024)
+    assert (node._send_timeout, node._progress_timeout) == (30.0, 5.0)
+    assert FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", send_timeout=2)._progress_timeout == 2
+
+
+def test_a_result_queue_of_zero_keeps_nothing() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", result_queue_size=0)
+        await node._deliver(Result.ok(entry("c", "1", "t-1")))
+        assert (node.queued_result_count, node.dropped_result_count) == (0, 1)
+
+    play(scenario)
+
+
+def test_the_successes_sent_are_remembered_bounded_and_a_cancel_forgets_them() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        link = Link()
+        node._ws = link
+        outbox = node._results
+        for n in range(fermion._REMEMBERED_COUNT + 1):
+            await node._deliver(Result.ok(entry("c", str(n), f"t-{n}")))
+        assert outbox.success_of("t-0") is None, "the oldest success is forgotten past the count"
+        assert outbox.success_of("t-1") == to_json(link.sent[1])
+        await node._deliver(Result.ok(entry("c", "big", "t-big"), {"x": "y" * fermion._REMEMBERED_BYTES}))
+        assert outbox.success_of("t-big") is None, "sent, but larger than the memory: not remembered"
+        assert link.sent[-1].task_id == "t-big"
+        await node._deliver(Result.failure(entry("c", "f", "t-f"), "no"))
+        assert outbox.success_of("t-f") is None, "a failure is never remembered"
+        assert outbox.success_of(None) is None
+        await node._cancel(Cancel("c", "Task_S", "ENTRY", "deleted", False, "t-5"), link)
+        assert outbox.success_of("t-5") is None
+        assert outbox.success_of("t-6") is not None
+
+    play(scenario)
+
+
+def test_a_waiting_success_answers_a_resend_by_the_replay_of_the_waiting_results() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", [Entries()])
+        await node._deliver(Result.failure(entry("c", "0", "t-0"), "no"))
+        await node._deliver(Result.ok(entry("c", "1", "t-1"), {"n": "1"}))
+        await node._execute(entry("c", "1", "t-1"))  # not connected: nothing to answer on, nothing run
+        assert node.queued_result_count == 2
+        assert not node._running
+        link = Link()
+        node._ws = link
+        await node._execute(entry("c", "1", "t-1"))
+        assert [(r.task_id, r.success) for r in link.sent] == [("t-0", False), ("t-1", True)], "the waiting results, in order"
+        assert node.queued_result_count == 0
+        broken = Link()
+        await broken.close()
+        node._ws = broken
+        await node._execute(entry("c", "1", "t-1"))  # the answer cannot be sent: only logged, fermion sends again
+        assert not node._running
+
+    play(scenario)
+
+
+def test_a_send_that_stalls_fails_within_its_bound_and_the_result_waits() -> None:
+    async def scenario() -> None:
+        stalled = Link(stalls=lambda frame: isinstance(frame, Result | Progress))
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", send_timeout=0.05)
+        node._ws = stalled
+        await asyncio.wait_for(node._deliver(Result.ok(entry("c", "1", "t-1"))), 1)
+        assert node.queued_result_count == 1, "the result waits for the next connection"
+        context = TaskContext(entry("c", "2", "t-2"), node._send_progress)
+        await asyncio.wait_for(context.progress({"phase": "x"}), 1)  # an event is bounded too, and dropped
+        assert stalled.sent == []
+        node._ws = None
+        await context.progress({"phase": "y"})  # disconnected: dropped at once
+        assert node.queued_result_count == 1
+
+    play(scenario)
+
+
+def test_a_stall_before_the_hello_leaves_no_connection_and_the_node_tries_again() -> None:
+    async def scenario() -> None:
+        first = Link(stalls=lambda frame: isinstance(frame, Hello))
+        second = Link()
+        node = FermionNode(
+            "http://127.0.0.1:9",
+            "a",
+            "0",
+            lambda: "t",
+            send_timeout=0.05,
+            reconnect_interval=0.01,
+            connector=links(first, second),
+        )
+        task = asyncio.create_task(node.run())
+        await until(lambda: node.connected, "the second link")
+        assert first.closed.is_set()
+        assert node._ws is second
+        assert [type(f).__name__ for f in second.sent] == ["Auth", "Hello"]
+        assert node.sessions == 1
+        await node.stop()
+        await asyncio.wait_for(task, 1)
+
+    play(scenario)
+
+
+def test_a_failed_replay_ends_the_session_and_the_rest_waits_for_the_next_one() -> None:
+    async def scenario() -> None:
+        first = Link(stalls=lambda frame: isinstance(frame, Result) and frame.task_id == "t-2")
+        second = Link()
+        node = FermionNode(
+            "http://127.0.0.1:9",
+            "a",
+            "0",
+            lambda: "t",
+            send_timeout=0.05,
+            reconnect_interval=0.01,
+            connector=links(first, second),
+        )
+        for n in (1, 2, 3):
+            await node._deliver(Result.ok(entry("c", str(n), f"t-{n}")))
+        await node.start_workflow("w", "s1")
+        task = asyncio.create_task(node.run())
+        await until(lambda: node.connected and node._ws is second and len(second.sent) == 5, "the second session")
+        assert [r.task_id for r in first.sent if isinstance(r, Result)] == ["t-1"]
+        assert [getattr(f, "task_id", type(f).__name__) for f in second.sent[2:]] == ["t-2", "t-3", "Start"]
+        assert (node.queued_result_count, node.pending_count) == (0, 0)
+        await node.stop()
+        await asyncio.wait_for(task, 1)
+
+    play(scenario)
+
+
+def test_the_stop_is_not_held_back_by_a_start_stalled_under_the_lock() -> None:
+    async def scenario() -> None:
+        link = Link(stalls=lambda frame: isinstance(frame, Start))
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", connector=links(link))
+        task = asyncio.create_task(node.run())
+        await until(lambda: node.connected, "connected")
+        start = asyncio.create_task(node.start_workflow("w", "s1"))
+        await asyncio.sleep(0.02)
+        assert not start.done(), "the start stalls (30 s bound)"
+        await asyncio.wait_for(node.stop(), 1)
+        await asyncio.wait_for(start, 1)  # closing the connection fails the stalled send at once: the start waits
+        assert node.pending_count == 1
+        await asyncio.wait_for(task, 1)
+
+    play(scenario)
+
+
+def test_a_result_produced_during_the_stop_is_sent_while_the_connection_is_open_and_never_queued(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        link = Link()
+        node._ws = link
+        node._stop.set()  # the stop has begun, the connection is still open
+        await node._deliver(Result.ok(entry("c", "1", "t-1")))
+        assert [r.task_id for r in link.sent] == ["t-1"]
+        await link.close()
+        await node._deliver(Result.ok(entry("c", "2", "t-2")))
+        node._ws = None
+        await node._deliver(Result.ok(entry("c", "3", "t-3")))
+        assert node.queued_result_count == 0, "nothing is queued once the node stops"
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [r.getMessage() for r in caplog.records if "not delivered" in r.getMessage()] == [
+        "fermion-node=shutdown correlationId=c taskId=t-2 result not delivered",
+        "fermion-node=shutdown correlationId=c taskId=t-3 result not delivered",
+    ]
+
+
+def test_the_stop_closes_the_connection_first_and_counts_what_was_not_delivered(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fermion, "_CLOSE_TIMEOUT", 0.05)
+
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        await node._deliver(Result.ok(entry("c", "1", "t-1")))
+        await node.start_workflow("w", "s1")
+        link = Link()
+        node._ws = link
+
+        class Hangs(Link):
+            async def close(self) -> None:
+                await asyncio.Event().wait()  # a close that never ends is bounded too
+
+        await node.stop()
+        assert link.closed.is_set()
+        node._ws = Hangs()
+        node._stop.clear()
+        await asyncio.wait_for(node.stop(), 1)
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    messages = [r.getMessage() for r in caplog.records]
+    assert "fermion-node=shutdown node=a-0 results=1 not delivered" in messages
+    assert "fermion-node=shutdown node=a-0 pending=1 not submitted" in messages
+
+
+def test_a_cancel_during_a_replay_drops_the_result_in_flight_from_the_queue_and_the_memory() -> None:
+    class Paused(Link):
+        def __init__(self) -> None:
+            super().__init__()
+            self.go = asyncio.Event()
+            self.sending = asyncio.Event()
+
+        async def send(self, message: str) -> None:
+            self.sending.set()
+            await self.go.wait()
+            await super().send(message)
+
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        await node._deliver(Result.ok(entry("c", "1", "t-1")))
+        await node._deliver(Result.ok(entry("c", "2", "t-2")))
+        paused = Paused()
+        replay = asyncio.create_task(node._results.replay(paused))
+        await paused.sending.wait()  # t-1 is on its way
+        assert node._results.cancel(Cancel("c", "Task_S", "ENTRY", "deleted", False, "t-1")) == 1
+        paused.go.set()
+        await asyncio.wait_for(replay, 1)
+        assert [r.task_id for r in paused.sent] == ["t-1", "t-2"]
+        assert node.queued_result_count == 0
+        assert node._results.success_of("t-1") is None, "a cancelled result is not remembered"
+        assert node._results.success_of("t-2") is not None
+
+    play(scenario)
+
+
+def test_an_answer_for_an_entry_no_longer_known_sends_nothing() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        link = Link()
+        node._ws = link
+        await node._results.answer("t-gone")  # forgotten between the lookup and the answer
+        assert link.sent == []
 
     play(scenario)
