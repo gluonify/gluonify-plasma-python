@@ -4,9 +4,15 @@ The messages are frozen dataclasses; :func:`to_json` writes them exactly as Jack
 discriminator, absent values left out, sorted slot maps), so the fixtures of ``gluonify-plasma/sdk/src/test/resources/fermion``
 read and write back byte for byte in both languages. :class:`FermionNode` (extra ``gluonify[fermion]``, which adds ``websockets``)
 connects a Python process to gluonify-fermion as a node: ``auth`` then ``hello``, the tasks run concurrently with a heartbeat,
-``cancel`` reaches the running handler, ``done`` and ``error`` reach the callbacks, ``start`` frames wait in a bounded
+``cancel`` reaches the running handler (a cancel for a task that does not run here is acknowledged at once with
+:meth:`Result.interrupted`), ``done`` and ``error`` reach the callbacks, ``start`` frames wait in a bounded
 queue during an outage, and the node reconnects by itself. A task's frames (``progress``, ``result``) go on the connection that is
 open when they are sent: a task that outlives its connection delivers them after the reconnection, never on the closed one.
+
+Task entry (``taskId``, round 79, as Java's ``FermionClientEndpoint``): every ``result`` and ``progress`` repeats the
+``taskId`` of its ``command``; a running task is known by its ``taskId`` when the command carries one (by ``correlationId`` and
+``stepId`` otherwise), so a ``cancel`` that names an entry stops that entry only, even when another entry of the same step runs
+beside it.
 """
 
 from __future__ import annotations
@@ -46,6 +52,8 @@ DEFAULT_ZONE = "Europe/Paris"
 _DAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
 _JSON = "json"
 _CORRELATION_ID = "correlationId"
+_TASK_KEY = "task:"
+_STEP_KEY = "step:"
 
 
 class FermionProtocolError(ValueError):
@@ -392,7 +400,11 @@ class Command(_Record):
 
 @dataclass(frozen=True, slots=True)
 class Result(_Record):
-    """End of a task: success with a payload, or failure with a message and a machine-readable kind."""
+    """End of a task: success with a payload, or failure with a message and a machine-readable kind.
+
+    ``task_id`` repeats :attr:`Command.task_id` (since round 79): fermion drops a result whose ``task_id`` names another entry
+    into the step than the one it waits for; ``None`` from a node that does not echo it (matched by instance and step as before).
+    """
 
     T: ClassVar[str] = "result"
     correlation_id: str
@@ -403,13 +415,14 @@ class Result(_Record):
     error_kind: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     step_id: str | None = None
+    task_id: str | None = None
 
     def __post_init__(self) -> None:
         _payload(self)
 
     @classmethod
     def ok(cls, command: Command, payload: Mapping[str, Any] | None = None) -> Result:
-        """Success in response to ``command``."""
+        """Success in response to ``command``: repeats its transaction, action, step and ``task_id``."""
         return cls(
             command.correlation_id,
             command.global_transaction_id,
@@ -419,19 +432,40 @@ class Result(_Record):
             None,
             dict(payload or {}),
             command.step_id,
+            command.task_id,
         )
 
     @classmethod
     def failure(cls, command: Command, error: str | None, error_kind: str | None = None) -> Result:
-        """Failure in response to ``command``."""
+        """Failure in response to ``command``: repeats its transaction, action, step and ``task_id``."""
         return cls(
-            command.correlation_id, command.global_transaction_id, command.action, False, error, error_kind, {}, command.step_id
+            command.correlation_id,
+            command.global_transaction_id,
+            command.action,
+            False,
+            error,
+            error_kind,
+            {},
+            command.step_id,
+            command.task_id,
+        )
+
+    @classmethod
+    def interrupted(cls, cancel: Cancel) -> Result:
+        """Acknowledgement of ``cancel`` for a task that does not run (or no longer runs) on the node: a failure of kind
+        :data:`INTERRUPTED` whose error is the cancel's reason, repeating its instance, action, step and ``task_id``."""
+        return cls(
+            cancel.correlation_id, None, cancel.action, False, cancel.reason, INTERRUPTED, {}, cancel.step_id, cancel.task_id
         )
 
 
 @dataclass(frozen=True, slots=True)
 class Progress(_Record):
-    """Heartbeat of a running task, with an optional structured event ``data`` (empty is ``None``)."""
+    """Heartbeat of a running task, with an optional structured event ``data`` (empty is ``None``).
+
+    ``task_id`` repeats :attr:`Command.task_id` (since round 79): fermion ignores the heartbeat of an entry it no longer waits
+    for.
+    """
 
     T: ClassVar[str] = "progress"
     correlation_id: str
@@ -440,6 +474,7 @@ class Progress(_Record):
     step_id: str | None = None
     message: str | None = None
     data: dict[str, Any] | None = None
+    task_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.data:
@@ -447,7 +482,7 @@ class Progress(_Record):
 
     @classmethod
     def of(cls, command: Command, message: str | None = None, data: Mapping[str, Any] | None = None) -> Progress:
-        """Progress of ``command``."""
+        """Progress of ``command``: repeats its transaction, action, step and ``task_id``."""
         return cls(
             command.correlation_id,
             command.global_transaction_id,
@@ -455,6 +490,7 @@ class Progress(_Record):
             command.step_id,
             message,
             dict(data) if data else None,
+            command.task_id,
         )
 
 
@@ -476,7 +512,11 @@ class Done(_Record):
 
 @dataclass(frozen=True, slots=True)
 class Cancel(_Record):
-    """Order to stop the running task (fermion -> node); ``resumable`` asks the node to keep its checkpoint."""
+    """Order to stop the running task (fermion -> node); ``resumable`` asks the node to keep its checkpoint.
+
+    ``task_id`` (since round 79) names the entry into the step to stop: the node stops that entry only, never another entry of
+    the same step, and its acknowledgement repeats it; ``None`` from a fermion that does not send it (found by instance and step).
+    """
 
     T: ClassVar[str] = "cancel"
     correlation_id: str
@@ -484,6 +524,7 @@ class Cancel(_Record):
     action: str
     reason: str | None = None
     resumable: bool = False
+    task_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -566,6 +607,15 @@ class TaskContext:
         """Sends a structured progress event (phase, tool call, cost so far; never a secret). An empty event is not sent."""
         if data:
             await self._send(Progress.of(self.command, None, data))
+
+    def ok(self, payload: Mapping[str, Any] | None = None) -> Result:
+        """A success of this task (for code that writes its own frames): repeats its instance, transaction, action, step and
+        ``task_id``."""
+        return Result.ok(self.command, payload)
+
+    def failure(self, error: str | None, error_kind: str | None = None) -> Result:
+        """A failure of this task (for code that writes its own frames), with the same ids as :meth:`ok`."""
+        return Result.failure(self.command, error, error_kind)
 
 
 class SkillHandler(ABC):
@@ -760,7 +810,7 @@ class FermionNode:
         self._pending: list[Start] = []
         self._outbox: list[FermionMsg] = []
         self._ws: Any = None
-        self._running: dict[tuple[str, str | None], tuple[SkillHandler, TaskContext]] = {}
+        self._running: dict[str, tuple[SkillHandler, TaskContext]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._stop = asyncio.Event()
         self._on_done: Callable[[str, dict[str, Any]], Any] | None = None
@@ -905,8 +955,9 @@ class FermionNode:
             await send(Result.failure(command, f"No handler for action {command.action}", "NO_HANDLER"))
             return
         context = TaskContext(command, send)
-        key = (command.correlation_id, command.step_id)
-        self._running[key] = (handler, context)
+        key = _running_key(command)
+        entry = (handler, context)
+        self._running[key] = entry
         beat = asyncio.create_task(self._beat(command, send)) if self._heartbeat > 0 else None
         try:
             out = await handler.handle(context)
@@ -921,7 +972,8 @@ class FermionNode:
         finally:
             if beat is not None:
                 beat.cancel()
-            self._running.pop(key, None)
+            if self._running.get(key) is entry:  # only its own registration: a resend of the entry may have replaced it
+                del self._running[key]
         await send(result)
 
     async def _beat(self, command: Command, send: Callable[[FermionMsg], Awaitable[None]]) -> None:
@@ -929,13 +981,26 @@ class FermionNode:
             await asyncio.sleep(self._heartbeat)
             await send(Progress.of(command))
 
+    def _find(self, cancel: Cancel) -> tuple[SkillHandler, TaskContext] | None:
+        """The running task ``cancel`` names: by its entry when the cancel carries a ``task_id`` (a task started without one is
+        then found by its step, never a task of another entry), else the first task of the instance and step (of the instance
+        when the step is absent)."""
+        if cancel.task_id is not None:
+            entry = self._running.get(_TASK_KEY + cancel.task_id)
+            if entry is not None:
+                return entry
+        return next((entry for entry in self._running.values() if _answers(entry[1].command, cancel)), None)
+
     async def _cancel(self, cancel: Cancel, ws: Any) -> None:
-        found = self._running.get((cancel.correlation_id, cancel.step_id))
-        if found is None and cancel.step_id is None:
-            found = next((v for (corr, _), v in self._running.items() if corr == cancel.correlation_id), None)
+        found = self._find(cancel)
         if found is None:
-            ack = Result(cancel.correlation_id, None, cancel.action, False, cancel.reason, INTERRUPTED, {}, cancel.step_id)
-            await _safe(lambda m: ws.send(to_json(m)), ack)
+            log.info(
+                "fermion-node=cancel correlationId=%s step=%s taskId=%s not running, acknowledged",
+                cancel.correlation_id,
+                cancel.step_id,
+                cancel.task_id,
+            )
+            await _safe(lambda m: ws.send(to_json(m)), Result.interrupted(cancel))
             return
         handler, context = found
         context.cancel = cancel
@@ -944,6 +1009,23 @@ class FermionNode:
             await handler.on_cancel(context, cancel)
         except Exception:
             log.exception("fermion-node=cancel correlationId=%s", cancel.correlation_id)
+
+
+def _running_key(command: Command) -> str:
+    """Key of a running task: its entry when the command names one, else its instance and step."""
+    if command.task_id is not None:
+        return _TASK_KEY + command.task_id
+    return f"{_STEP_KEY}{command.correlation_id}/{command.step_id or ''}"
+
+
+def _answers(command: Command, cancel: Cancel) -> bool:
+    """Whether ``cancel``, which found no task by its entry, may stop the task of ``command``: of its instance (and step when
+    given), and, when the cancel names an entry, started without one (a command sent before fermion named its entries)."""
+    return (
+        (cancel.task_id is None or command.task_id is None)
+        and command.correlation_id == cancel.correlation_id
+        and (cancel.step_id is None or cancel.step_id == command.step_id)
+    )
 
 
 async def _safe(send: Callable[[FermionMsg], Awaitable[None]], msg: FermionMsg) -> None:

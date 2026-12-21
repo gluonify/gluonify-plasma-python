@@ -7,6 +7,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -101,6 +102,77 @@ def test_task_context_exposes_the_task_id() -> None:
 
     assert TaskContext(Command("c", "g", RUN, {}, "S", TASK_ID), send).task_id == TASK_ID
     assert TaskContext(Command("c", "g", RUN), send).task_id is None
+
+
+def test_result_progress_and_cancel_read_the_task_id_when_present() -> None:
+    result = from_json((FIXTURES / "result-task-id.json").read_text())
+    progress = from_json((FIXTURES / "progress-task-id.json").read_text())
+    cancel = from_json((FIXTURES / "cancel-task-id.json").read_text())
+    assert isinstance(result, Result)
+    assert isinstance(progress, Progress)
+    assert isinstance(cancel, Cancel)
+    assert (result.task_id, result.step_id, result.payload) == (TASK_ID, "Task_Run", {"branch": "run/T-1/run-7", "cost": 0.5})
+    assert (progress.task_id, progress.data) == (TASK_ID, {"phase": "gate"})
+    assert (cancel.task_id, cancel.resumable, cancel.reason) == (TASK_ID, False, "superseded by its boundary timer")
+
+
+@pytest.mark.parametrize("name", ["result", "result-interrupted", "progress", "progress-heartbeat", "cancel"])
+def test_the_earlier_frames_read_without_a_task_id_and_write_none_out(name: str) -> None:
+    msg = from_json((FIXTURES / f"{name}.json").read_text())
+    assert isinstance(msg, Result | Progress | Cancel)
+    assert msg.task_id is None
+    assert "taskId" not in to_json(msg)
+
+
+def test_results_and_progress_of_a_command_echo_its_task_id() -> None:
+    entry = Command("c", "g", RUN, {}, "Task_Run", TASK_ID)
+    older = Command("c", "g", RUN, {}, "Task_Run")
+    assert Result.ok(entry, {}).task_id == TASK_ID
+    assert Result.failure(entry, "x", BUSY).task_id == TASK_ID
+    assert Progress.of(entry).task_id == TASK_ID
+    assert Progress.of(entry, "gate", {"phase": "gate"}).task_id == TASK_ID
+    assert [Result.ok(older).task_id, Result.failure(older, "x").task_id, Progress.of(older).task_id] == [None, None, None]
+    assert "taskId" not in to_json(Result.ok(older))
+
+
+def test_the_task_context_builds_results_with_the_ids_of_its_task() -> None:
+    async def send(_msg: fermion.FermionMsg) -> None:
+        return None
+
+    context = TaskContext(Command("c", "g", RUN, {}, "Task_Run", TASK_ID), send)
+    assert context.ok({"n": 1}) == Result("c", "g", RUN, True, None, None, {"n": 1}, "Task_Run", TASK_ID)
+    assert context.failure("disk is gone", "STORAGE_UNAVAILABLE") == Result(
+        "c", "g", RUN, False, "disk is gone", "STORAGE_UNAVAILABLE", {}, "Task_Run", TASK_ID
+    )
+    assert TaskContext(Command("c", None, RUN), send).ok().task_id is None
+
+
+def test_the_not_running_acknowledgement_repeats_the_cancel_and_its_task_id() -> None:
+    cancel = from_json((FIXTURES / "cancel-task-id.json").read_text())
+    assert isinstance(cancel, Cancel)
+    ack = Result.interrupted(cancel)
+    assert ack == Result("c-1", None, RUN, False, "superseded by its boundary timer", INTERRUPTED, {}, "Task_Run", TASK_ID)
+    assert to_json(ack) == (
+        '{"t":"result","correlationId":"c-1","action":"AGENT_RUN_L0_EDGE","success":false,'
+        '"error":"superseded by its boundary timer","errorKind":"interrupted","payload":{},"stepId":"Task_Run",'
+        f'"taskId":"{TASK_ID}"}}'
+    )
+    older = from_json((FIXTURES / "cancel.json").read_text())
+    assert isinstance(older, Cancel)
+    assert Result.interrupted(older).task_id is None
+
+
+def test_an_earlier_peer_ignores_the_echoed_task_id() -> None:
+    @dataclass(frozen=True, slots=True)
+    class EarlierResult(fermion._Record):
+        correlation_id: str
+        action: str
+        success: bool
+        step_id: str | None = None
+
+    data = json.loads((FIXTURES / "result-task-id.json").read_text())
+    earlier = EarlierResult(**EarlierResult._kwargs(data))
+    assert earlier == EarlierResult("c-1", RUN, True, "Task_Run")
 
 
 def test_done_and_error_execution_id_are_read_and_written() -> None:
@@ -742,3 +814,129 @@ def test_no_matrix_version_logs_only_at_debug(
 
 def test_a_hello_built_by_hand_keeps_any_matrix_text() -> None:
     assert Hello("a", "n", matrix="1.2.3-rc1").matrix == "1.2.3-rc1", "the contract is unchanged: only the node filters"
+
+
+class Entries(SkillHandler):
+    """Each task reports its number ``n``, then waits for its release (a success) or its cancel (a failure "stopped <n>")."""
+
+    action = "ENTRY"
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+        self.release: dict[str, asyncio.Event] = {}
+
+    def gate(self, n: str) -> asyncio.Event:
+        return self.release.setdefault(n, asyncio.Event())
+
+    async def handle(self, context: TaskContext) -> Mapping[str, Any] | None:
+        n = str(context.payload["n"])
+        await context.progress({"n": n})
+        self.started.append(n)
+        waits = {asyncio.create_task(context.cancelled.wait()), asyncio.create_task(self.gate(n).wait())}
+        _, pending = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        for wait in pending:
+            wait.cancel()
+        if context.cancelled.is_set():
+            raise SkillFailure(INTERRUPTED, f"stopped {n}")
+        return {"n": n}
+
+
+def entry(correlation_id: str, n: str, task_id: str | None, step_id: str = "Task_S") -> Command:
+    return Command(correlation_id, "g", "ENTRY", {"n": n}, step_id, task_id)
+
+
+async def answer(server: FakeFermion, error: str) -> Result:
+    """The result whose error is ``error`` (a handler's "stopped <n>" or an acknowledgement's reason)."""
+    await until(lambda: any(r.error == error for r in server.of(Result)), error)
+    return next(r for r in server.of(Result) if r.error == error)
+
+
+def test_results_heartbeats_and_events_echo_the_command_task_id() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0.02):
+            await until(lambda: len(server.frames) >= 2, "hello")
+            await server.send(entry("e1", "1", "t-1"))
+            await until(lambda: sum(p.correlation_id == "e1" and p.data is None for p in server.of(Progress)) >= 2, "heartbeats")
+            entries.gate("1").set()
+            await until(lambda: any(r.correlation_id == "e1" for r in server.of(Result)), "e1 result")
+            await server.send(entry("e2", "2", None))
+            await server.send(Command("e3", "g", "NOPE", {}, "Task_S", "t-3"))
+            entries.gate("2").set()
+            await until(lambda: len(server.of(Result)) == 3, "three results")
+            by = {r.correlation_id: r for r in server.of(Result)}
+            assert (by["e1"].success, by["e1"].task_id, by["e1"].payload) == (True, "t-1", {"n": "1"})
+            assert (by["e2"].success, by["e2"].task_id) == (True, None)
+            assert (by["e3"].error_kind, by["e3"].task_id) == ("NO_HANDLER", "t-3")
+            progress = {p.correlation_id: set() for p in server.of(Progress)}
+            for p in server.of(Progress):
+                progress[p.correlation_id].add(p.task_id)
+            assert progress == {"e1": {"t-1"}, "e2": {None}}
+            assert any(p.data == {"n": "1"} for p in server.of(Progress)), "the handler's event"
+
+    play(scenario)
+
+
+def test_two_entries_of_one_step_run_at_once_and_a_cancel_stops_only_its_own() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0):
+            await until(lambda: len(server.frames) >= 2, "hello")
+            await server.send(entry("c1", "1", "t-1"))
+            await server.send(entry("c1", "2", "t-2"))
+            await until(lambda: len(entries.started) == 2, "both entries run")
+            await server.send(Cancel("c1", "Task_S", "ENTRY", "superseded", False, "t-1"))
+            stopped = await answer(server, "stopped 1")
+            assert (stopped.error_kind, stopped.task_id) == (INTERRUPTED, "t-1")
+            # an entry that does not run here is acknowledged at once; t-2 (another entry) is not stopped in its place
+            await server.send(Cancel("c1", "Task_S", "ENTRY", "not here", False, "t-9"))
+            ack = await answer(server, "not here")
+            assert (ack.success, ack.error_kind, ack.step_id, ack.task_id) == (False, INTERRUPTED, "Task_S", "t-9")
+            await server.send(Cancel("c1", "Task_S", "ENTRY", "deleted", False, "t-2"))
+            assert (await answer(server, "stopped 2")).task_id == "t-2"
+
+    play(scenario)
+
+
+def test_the_end_of_a_task_removes_only_its_own_registration() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0):
+            await until(lambda: len(server.frames) >= 2, "hello")
+            await server.send(entry("c2", "3", "t-3"))
+            await until(lambda: entries.started == ["3"], "first delivery")
+            await server.send(entry("c2", "4", "t-3"))  # the same entry delivered again: its registration replaces the first
+            await until(lambda: entries.started == ["3", "4"], "second delivery")
+            entries.gate("3").set()
+            await until(lambda: bool(server.of(Result)), "the first delivery ends")
+            await server.send(Cancel("c2", "Task_S", "ENTRY", "deleted", False, "t-3"))
+            assert (await answer(server, "stopped 4")).task_id == "t-3"
+
+    play(scenario)
+
+
+def test_a_cancel_finds_a_task_started_without_an_entry_and_an_entry_by_its_step_or_instance() -> None:
+    async def scenario() -> None:
+        server = FakeFermion()
+        entries = Entries()
+        async with running(server, [entries], heartbeat_interval=0):
+            await until(lambda: len(server.frames) >= 2, "hello")
+            await server.send(entry("c3", "5", None))
+            await server.send(entry("c4", "6", "t-6"))
+            await server.send(entry("c5", "7", "t-7"))
+            await until(lambda: len(entries.started) == 3, "three tasks run")
+            # a cancel naming an entry stops a task started without one (a command sent before fermion named its entries)
+            await server.send(Cancel("c3", "Task_S", "ENTRY", "deleted", False, "t-5"))
+            assert (await answer(server, "stopped 5")).task_id is None
+            # a cancel without an entry: by instance and step, else by instance
+            await server.send(Cancel("c4", "Task_Other", "ENTRY", "wrong step", False))
+            assert (await answer(server, "wrong step")).task_id is None
+            await server.send(Cancel("c4", "Task_S", "ENTRY", "deleted", False))
+            assert (await answer(server, "stopped 6")).task_id == "t-6"
+            await server.send(Cancel("c5", None, "ENTRY", "deleted", False))
+            assert (await answer(server, "stopped 7")).task_id == "t-7"
+
+    play(scenario)
