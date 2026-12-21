@@ -25,6 +25,7 @@ from gluonify.fermion import (
     Command,
     Done,
     Error,
+    FermionClientConfig,
     FermionNode,
     FermionProtocolError,
     FermionQueueFullError,
@@ -754,11 +755,13 @@ def test_the_node_announces_its_matrix_version_from_the_argument_then_the_enviro
     monkeypatch.delenv(ENV_MATRIX, raising=False)
     assert ENV_MATRIX == "GLUONIFY_FERMION_CLIENT_MATRIX"
     assert node().hello().matrix is None, "neither: nothing announced"
-    assert node(matrix="0.9.5").hello().matrix == "0.9.5"
+    assert node(config=FermionClientConfig(matrix="0.9.5")).hello().matrix == "0.9.5"
     monkeypatch.setenv(ENV_MATRIX, " 0.9.6 ")
     assert node().hello().matrix == "0.9.6"
-    assert node(matrix=" ").hello().matrix == "0.9.6", "a blank argument falls back to the environment"
-    assert node(matrix="0.9.5").hello().matrix == "0.9.5", "the argument comes first"
+    assert node(config=FermionClientConfig(matrix=" ")).hello().matrix == "0.9.6", (
+        "a blank argument falls back to the environment"
+    )
+    assert node(config=FermionClientConfig(matrix="0.9.5")).hello().matrix == "0.9.5", "the argument comes first"
     monkeypatch.setenv(ENV_MATRIX, "  ")
     assert node().hello().matrix is None, "a blank variable is no announcement"
 
@@ -768,7 +771,7 @@ def test_the_matrix_version_travels_in_the_hello_frame(monkeypatch: pytest.Monke
 
     async def scenario() -> None:
         server = FakeFermion()
-        async with running(server, [Echo()], matrix="0.9.5"):
+        async with running(server, [Echo()], config=FermionClientConfig(matrix="0.9.5")):
             await until(lambda: len(server.frames) >= 2, "auth and hello")
             hello = server.frames[1]
             assert isinstance(hello, Hello)
@@ -786,7 +789,7 @@ def test_a_release_matrix_version_is_announced_in_its_canonical_form(
 ) -> None:
     monkeypatch.delenv(ENV_MATRIX, raising=False)
     caplog.set_level(logging.DEBUG, logger="gluonify.fermion")
-    node = FermionNode("http://127.0.0.1:1", "tracker", "0", lambda: None, matrix=configured)
+    node = FermionNode("http://127.0.0.1:1", "tracker", "0", lambda: None, config=FermionClientConfig(matrix=configured))
     assert node.hello().matrix == announced
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.INFO, f"fermion-node=matrix version={announced} announced (configured {configured.strip()})")
@@ -822,7 +825,7 @@ def test_any_other_matrix_value_is_announced_as_nothing_with_one_warning(
 ) -> None:
     monkeypatch.delenv(ENV_MATRIX, raising=False)
     caplog.set_level(logging.DEBUG, logger="gluonify.fermion")
-    node = FermionNode("http://127.0.0.1:1", "tracker", "0", lambda: None, matrix=configured)
+    node = FermionNode("http://127.0.0.1:1", "tracker", "0", lambda: None, config=FermionClientConfig(matrix=configured))
     assert node.hello().matrix is None
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (
@@ -838,7 +841,7 @@ def test_no_matrix_version_logs_only_at_debug(
 ) -> None:
     monkeypatch.delenv(ENV_MATRIX, raising=False)
     caplog.set_level(logging.DEBUG, logger="gluonify.fermion")
-    node = FermionNode("http://127.0.0.1:1", "tracker", "0", lambda: None, matrix=configured)
+    node = FermionNode("http://127.0.0.1:1", "tracker", "0", lambda: None, config=FermionClientConfig(matrix=configured))
     assert node.hello().matrix is None
     assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
         (logging.DEBUG, "fermion-node=matrix none configured, nothing announced")
@@ -1022,7 +1025,7 @@ def test_a_failed_task_leaves_the_running_set_before_its_result_goes_out() -> No
         seen: list[bool] = []
 
         async def deliver(result: Result) -> None:
-            seen.append(any(entry[1].command.task_id == "t-1" for entry in node._running.values()))
+            seen.append(any(entry.context.command.task_id == "t-1" for entry in node._running.values()))
 
         node._deliver = deliver  # type: ignore[method-assign]
         await node._execute(Command("c", None, "FAIL", {}, "Task_F", "t-1"))
@@ -1118,7 +1121,12 @@ def test_the_waiting_results_are_bounded_in_count_and_bytes_and_the_oldest_is_dr
     async def scenario() -> None:
         size = len(to_json(result(1)).encode())
         node = FermionNode(
-            "http://127.0.0.1:9", "a", "0", lambda: "t", queue_size=1, result_queue_size=3, result_queue_bytes=3 * size
+            "http://127.0.0.1:9",
+            "a",
+            "0",
+            lambda: "t",
+            queue_size=1,
+            config=FermionClientConfig(result_queue_size=3, result_queue_bytes=3 * size),
         )
         for n in range(1, 5):
             await node._deliver(result(n))
@@ -1146,12 +1154,15 @@ def test_the_result_queue_defaults_follow_the_java_client() -> None:
     node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
     assert (node._results._max_count, node._results._max_bytes) == (100, 16 * 1024 * 1024)
     assert (node._send_timeout, node._progress_timeout) == (30.0, 5.0)
-    assert FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", send_timeout=2)._progress_timeout == 2
+    assert (
+        FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", config=FermionClientConfig(send_timeout=2))._progress_timeout
+        == 2
+    )
 
 
 def test_a_result_queue_of_zero_keeps_nothing() -> None:
     async def scenario() -> None:
-        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", result_queue_size=0)
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", config=FermionClientConfig(result_queue_size=0))
         await node._deliver(Result.ok(entry("c", "1", "t-1")))
         assert (node.queued_result_count, node.dropped_result_count) == (0, 1)
 
@@ -1206,7 +1217,7 @@ def test_a_waiting_success_answers_a_resend_by_the_replay_of_the_waiting_results
 def test_a_send_that_stalls_fails_within_its_bound_and_the_result_waits() -> None:
     async def scenario() -> None:
         stalled = Link(stalls=lambda frame: isinstance(frame, Result | Progress))
-        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", send_timeout=0.05)
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", config=FermionClientConfig(send_timeout=0.05))
         node._ws = stalled
         await asyncio.wait_for(node._deliver(Result.ok(entry("c", "1", "t-1"))), 1)
         assert node.queued_result_count == 1, "the result waits for the next connection"
@@ -1229,7 +1240,7 @@ def test_a_stall_before_the_hello_leaves_no_connection_and_the_node_tries_again(
             "a",
             "0",
             lambda: "t",
-            send_timeout=0.05,
+            config=FermionClientConfig(send_timeout=0.05),
             reconnect_interval=0.01,
             connector=links(first, second),
         )
@@ -1254,7 +1265,7 @@ def test_a_failed_replay_ends_the_session_and_the_rest_waits_for_the_next_one() 
             "a",
             "0",
             lambda: "t",
-            send_timeout=0.05,
+            config=FermionClientConfig(send_timeout=0.05),
             reconnect_interval=0.01,
             connector=links(first, second),
         )
@@ -1379,5 +1390,21 @@ def test_an_answer_for_an_entry_no_longer_known_sends_nothing() -> None:
         node._ws = link
         await node._results.answer("t-gone")  # forgotten between the lookup and the answer
         assert link.sent == []
+
+    play(scenario)
+
+
+def test_a_running_entry_is_its_own_registration_even_with_equal_fields() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        handler = Entries()
+        context = TaskContext(entry("c", "1", None), node._send_progress)
+        first, second = fermion._Running(handler, context), fermion._Running(handler, context)
+        assert first != second, "compared by identity"
+        node._running["k"] = second
+        node._release("k", first)
+        assert node._running == {"k": second}, "the end of one delivery leaves the other's registration"
+        node._release("k", second)
+        assert not node._running
 
     play(scenario)

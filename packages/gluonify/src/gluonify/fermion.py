@@ -13,7 +13,8 @@ Reconnection (round 81, as Java's ``FermionClient`` and ``ResultOutbox``): a res
 bounded in count and bytes (oldest dropped first, with a warning and a counter); heartbeats and events are never queued. After
 each ``hello`` the node sends, in order, the queued results, the queued starts, then one heartbeat per task still running. A
 command fermion sends again for an entry (``taskId``) that runs here is answered by one heartbeat, one whose success is known here
-(waiting, or among the last successes sent) by that same result; a failed or unknown entry runs (a retry must run). Every send is
+(waiting, or among the last successes sent) by that same result; a failed or unknown entry runs (a retry carries a new
+``taskId`` since gluonify-fermion round 83; an older fermion kept the failed one, and a retry must run). Every send is
 bounded in time, and :meth:`FermionNode.stop` closes the connection first.
 
 Task entry (``taskId``, round 79, as Java's ``FermionClientEndpoint``): every ``result`` and ``progress`` repeats the
@@ -388,11 +389,11 @@ class Start(_Record):
 class Command(_Record):
     """Order to run a task (fermion -> node): ``action`` is the skill, ``step_id`` the BPMN node.
 
-    ``task_id`` is an opaque id of one entry of the engine into a step: it is the same on every resend of that entry
-    (result deadline, reconnection, redispatch, automatic retry) and new when the engine enters the step again (loop
-    iteration, fork branch, ``resumeFailed``). ``None`` from a fermion that does not send it. The pair
-    ``(correlation_id, step_id)`` is **not** an idempotency key: a loop repeats it.
-    """
+    ``task_id`` is an opaque id of one entry of the engine into a step: it is the same on every resend of that entry, which
+    follows no result (result deadline, reconnection, redispatch), and new when the engine enters the step again: an automatic
+    retry after a failed result (since gluonify-fermion round 83; an older fermion kept the failed entry's id), a loop iteration,
+    fork branch or ``resumeFailed``. ``None`` from a fermion that does not send it. The pair ``(correlation_id, step_id)`` is
+    **not** an idempotency key: a loop repeats it."""
 
     T: ClassVar[str] = "command"
     correlation_id: str
@@ -608,7 +609,7 @@ class TaskContext:
 
     @property
     def task_id(self) -> str | None:
-        """Id of this entry into the step (stable across resends, new for a loop iteration); ``None`` when fermion sends none."""
+        """Id of this entry into the step (kept by a resend, new for a loop or a retry); ``None`` from an older fermion."""
         return self.command.task_id
 
     async def progress(self, data: Mapping[str, Any]) -> None:
@@ -743,7 +744,7 @@ def _matrix_placeholder(text: str) -> bool:
 def _announced_matrix(argument: str | None) -> str | None:
     """The gluonify-matrix version :class:`FermionNode` announces, read once at construction, with one line that says why.
 
-    The ``matrix`` argument, else :data:`ENV_MATRIX` when the argument is absent or blank. Only a release version is announced,
+    :attr:`FermionClientConfig.matrix`, else :data:`ENV_MATRIX` when it is absent or blank. Only a release version is announced,
     in its canonical form (:func:`_matrix_release`); nothing configured logs at DEBUG, an unfiltered placeholder (expected in
     dev mode) at INFO, any other value (a pre-release suffix, a range, two numbers) at WARNING, and none of them is announced.
     The :class:`Hello` record itself keeps any text it is given: the contract does not change.
@@ -794,12 +795,22 @@ _CLOSE_TIMEOUT = 5.0
 """Bound, in seconds, on the close of the connection by :meth:`FermionNode.stop`."""
 
 
-async def _send_bounded(ws: Any, frame: str, timeout: float) -> None:
-    """Sends a frame, bounded by ``timeout``: a send that does not complete in time fails as on a closed connection.
+@dataclass(frozen=True, slots=True)
+class FermionClientConfig:
+    """Settings of a :class:`FermionNode` beyond its published arguments, after Java's ``FermionClientConfig`` (properties
+    ``gluonify.fermion.client.*``, named here as this SDK names its arguments).
 
-    A text frame is written whole before ``send`` waits for the write buffer to drain, so a send cut by the bound leaves no half
-    frame: the frame may still go out (fermion drops a duplicate result), and a result is kept for the next connection."""
-    await asyncio.wait_for(ws.send(frame), timeout)
+    ``result_queue_size`` (``result-queue-size``, 100; ``0``: none kept) and ``result_queue_bytes`` (``result-queue-bytes``, 16
+    MiB of UTF-8 frames) bound the task results kept while disconnected, the oldest dropped first. ``send_timeout``
+    (``send-timeout``, 30 s) bounds every send, a heartbeat or an event waiting at most the smaller of it and 5 s: a send cut by
+    the bound fails as on a closed connection (a text frame is written whole before ``send`` waits for the write buffer to drain,
+    so no half frame is left; the frame may still go out, and fermion drops a duplicate result). ``matrix`` (``matrix``): the
+    gluonify-matrix bundle version announced in :class:`Hello`, else :data:`ENV_MATRIX` when absent or blank."""
+
+    result_queue_size: int = 100
+    result_queue_bytes: int = DEFAULT_RESULT_QUEUE_BYTES
+    send_timeout: float = 30.0
+    matrix: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -899,9 +910,9 @@ class _ResultOutbox:
     the send fails) into a queue bounded by ``max_count`` and ``max_bytes``, replayed after the next ``hello``. The successful
     results sent are remembered (:data:`_REMEMBERED_COUNT` results, :data:`_REMEMBERED_BYTES` bytes, oldest forgotten first), so
     that a command fermion sends again for an entry whose success it has not received is answered with that result instead of
-    running the task again. A failed result is never used as an answer: fermion retries a failure under the same ``task_id``, and
-    a retry must run. The twin of Java's ``ResultOutbox``: sends and replays hold the outbox's lock; lookups and cancels, which do
-    not wait, do not need it."""
+    running the task again. A failed result is never used as an answer: a retry must run (since gluonify-fermion round 83 it
+    carries a new ``task_id``; an older fermion retried a failure under the same one). The twin of Java's ``ResultOutbox``: sends
+    and replays hold the outbox's lock; lookups and cancels, which do not wait, do not need it."""
 
     def __init__(
         self, current: Callable[[], Any], closing: Callable[[], bool], max_count: int, max_bytes: int, send_timeout: float
@@ -945,7 +956,8 @@ class _ResultOutbox:
             if ws is not None:
                 try:
                     await self._replay(ws)
-                    await _send_bounded(ws, entry.frame, self._timeout)
+                    async with asyncio.timeout(self._timeout):
+                        await ws.send(entry.frame)
                     self._remember(entry)
                     return
                 except Exception as e:
@@ -979,7 +991,8 @@ class _ResultOutbox:
     async def _replay(self, ws: Any) -> None:
         count = self.waiting
         while (head := self._waiting.peek()) is not None:
-            await _send_bounded(ws, head.frame, self._timeout)
+            async with asyncio.timeout(self._timeout):
+                await ws.send(head.frame)
             if self._waiting.remove(head):
                 _forget(self._waiting_successes, head)
                 self._remember(head)
@@ -1005,7 +1018,8 @@ class _ResultOutbox:
                     return
                 frame = self._sent_successes.get(task_id)
                 if frame is not None:
-                    await _send_bounded(ws, frame, self._timeout)
+                    async with asyncio.timeout(self._timeout):
+                        await ws.send(frame)
             except Exception as e:
                 log.debug("fermion-node=result taskId=%s answer not sent error=%s", task_id, e)
 
@@ -1019,21 +1033,23 @@ class _ResultOutbox:
         return len(removed)
 
 
-_Running = tuple[SkillHandler, TaskContext]
+@dataclass(frozen=True, slots=True, eq=False)
+class _Running:
+    """A task running here: its handler and its context. Compared by identity (``eq=False``): two deliveries of one step without
+    ``task_id`` hold equal fields, and only its own registration may be removed at its end."""
+
+    handler: SkillHandler
+    context: TaskContext
 
 
 class FermionNode:
     """A Python process as a fermion node. Call :meth:`run` in a task; :meth:`stop` ends it.
 
-    ``matrix``: the gluonify-matrix bundle version announced in :class:`Hello`; when the argument is absent or blank, the
-    environment variable ``GLUONIFY_FERMION_CLIENT_MATRIX`` (:data:`ENV_MATRIX`, read at construction); neither: nothing
-    announced. Only a release version ``x.y.z`` is announced, in its canonical form; an unfiltered placeholder or another value is
-    announced as nothing, with one log line that says why.
-
-    Bounds (the Java properties ``gluonify.fermion.client.*``, in this SDK's argument names): ``queue_size`` (100) ``start``
-    frames kept during an outage; ``result_queue_size`` (100) and ``result_queue_bytes`` (16 MiB of UTF-8 frames) task results
-    kept while disconnected, the oldest dropped first; ``send_timeout`` (30 s) on every send, a heartbeat or event waiting at most
-    5 s."""
+    ``queue_size`` (100): ``start`` frames kept during an outage. ``config`` (:class:`FermionClientConfig`): the result queue's
+    bounds, the send timeout and the gluonify-matrix bundle version announced in :class:`Hello` (when absent or blank, the
+    environment variable ``GLUONIFY_FERMION_CLIENT_MATRIX``, :data:`ENV_MATRIX`, read at construction; neither: nothing
+    announced). Only a release version ``x.y.z`` is announced, in its canonical form; an unfiltered placeholder or another value
+    is announced as nothing, with one log line that says why."""
 
     def __init__(
         self,
@@ -1046,15 +1062,13 @@ class FermionNode:
         used_workflows: Sequence[WorkflowDescriptor] = (),
         capacity: NodeCapacity | None = None,
         open_api_url: str | None = None,
-        matrix: str | None = None,
         reconnect_interval: float = 10.0,
         heartbeat_interval: float = 60.0,
         queue_size: int = 100,
-        result_queue_size: int = 100,
-        result_queue_bytes: int = DEFAULT_RESULT_QUEUE_BYTES,
-        send_timeout: float = 30.0,
         connector: Connector = _websockets_connect,
+        config: FermionClientConfig | None = None,
     ) -> None:
+        settings = config or FermionClientConfig()
         self.url = ws_url(url, app_id, node_id)
         self.app_id = app_id
         self.node_id = node_id
@@ -1062,13 +1076,13 @@ class FermionNode:
         self._handlers = {h.action: h for h in handlers}
         self._used = list(used_workflows)
         self._capacity = capacity
-        self._matrix = _announced_matrix(matrix)
+        self._matrix = _announced_matrix(settings.matrix)
         self._open_api_url = open_api_url
         self._reconnect = reconnect_interval
         self._heartbeat = heartbeat_interval
         self._queue_size = queue_size
-        self._send_timeout = send_timeout
-        self._progress_timeout = min(send_timeout, _PROGRESS_TIMEOUT)
+        self._send_timeout = settings.send_timeout
+        self._progress_timeout = min(settings.send_timeout, _PROGRESS_TIMEOUT)
         self._connect = connector
         self._pending: list[Start] = []
         self._ws: Any = None
@@ -1076,7 +1090,9 @@ class FermionNode:
         self._running: dict[str, _Running] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._stop = asyncio.Event()
-        self._results = _ResultOutbox(lambda: self._ws, self._stop.is_set, result_queue_size, result_queue_bytes, send_timeout)
+        self._results = _ResultOutbox(
+            lambda: self._ws, self._stop.is_set, settings.result_queue_size, settings.result_queue_bytes, settings.send_timeout
+        )
         self._on_done: Callable[[str, dict[str, Any]], Any] | None = None
         self._on_error: Callable[[str | None, str | None], Any] | None = None
         self.sessions = 0
@@ -1135,7 +1151,8 @@ class FermionNode:
             ws = self._ws
             if ws is not None and not self._pending:
                 try:
-                    await _send_bounded(ws, to_json(start), self._send_timeout)
+                    async with asyncio.timeout(self._send_timeout):
+                        await ws.send(to_json(start))
                     return
                 except Exception as e:
                     log.warning("fermion-node=send correlationId=%s error=%s, queued", correlation_id, e)
@@ -1186,17 +1203,23 @@ class FermionNode:
         if not token:
             raise RuntimeError("no fermion token")
         async with self._lock:
-            await _send_bounded(ws, to_json(Auth(token)), self._send_timeout)
-            await _send_bounded(ws, to_json(self.hello()), self._send_timeout)
+            async with asyncio.timeout(self._send_timeout):
+                await ws.send(to_json(Auth(token)))
+            async with asyncio.timeout(self._send_timeout):
+                await ws.send(to_json(self.hello()))
             self._ws = ws
             self.sessions += 1
             log.info("fermion-node=connected url=%s", self.url)
             await self._results.replay(ws)
             while self._pending:
-                await _send_bounded(ws, to_json(self._pending[0]), self._send_timeout)
+                async with asyncio.timeout(self._send_timeout):
+                    await ws.send(to_json(self._pending[0]))
                 self._pending.pop(0)
-            for _, context in list(self._running.values()):
-                await _send_bounded(ws, to_json(Progress.of(context.command)), self._send_timeout)
+            # the frames are written before the first send: a task that ends during one leaves the running set meanwhile
+            beats = [to_json(Progress.of(running.context.command)) for running in self._running.values()]
+            for beat in beats:
+                async with asyncio.timeout(self._send_timeout):
+                    await ws.send(beat)
         async for raw in ws:
             await self._receive(raw, ws)
 
@@ -1233,11 +1256,17 @@ class FermionNode:
         if ws is None:
             return False
         try:
-            await _send_bounded(ws, to_json(msg), self._progress_timeout)
+            async with asyncio.timeout(self._progress_timeout):
+                await ws.send(to_json(msg))
             return True
         except Exception as e:
             log.debug("fermion-node=progress error=%s", e)
             return False
+
+    async def _send_on(self, ws: Any, msg: FermionMsg) -> None:
+        """Sends ``msg`` on ``ws`` (the connection a frame came by), bounded by ``send_timeout``."""
+        async with asyncio.timeout(self._send_timeout):
+            await ws.send(to_json(msg))
 
     async def _execute(self, command: Command) -> None:
         handler = self._handlers.get(command.action)
@@ -1247,7 +1276,7 @@ class FermionNode:
             return
         context = TaskContext(command, self._send_progress)
         key = _running_key(command)
-        entry = (handler, context)
+        entry = _Running(handler, context)
         if not await self._register(key, entry, command):
             return
         beat = asyncio.create_task(self._beat(command)) if self._heartbeat > 0 else None
@@ -1255,7 +1284,7 @@ class FermionNode:
             result = await _outcome(handler, context)
             _cancel_beat(beat)
             if not result.success:
-                # a failure invites a retry under the same task_id: it must find the entry free, not be taken for a resend
+                # a failure invites a retry (under the same task_id from a fermion before round 83): it must find the entry free
                 self._release(key, entry)
             await self._deliver(result)
         finally:
@@ -1289,7 +1318,9 @@ class FermionNode:
         return True
 
     def _release(self, key: str, entry: _Running) -> None:
-        if self._running.get(key) is entry:  # only its own registration: a command without task_id may have replaced it
+        if (
+            self._running.get(key) == entry
+        ):  # only its own registration (identity): a command without task_id may have replaced it
             del self._running[key]
 
     async def _beat(self, command: Command) -> None:
@@ -1305,7 +1336,7 @@ class FermionNode:
             entry = self._running.get(_TASK_KEY + cancel.task_id)
             if entry is not None:
                 return entry
-        return next((entry for entry in self._running.values() if _answers(entry[1].command, cancel)), None)
+        return next((entry for entry in self._running.values() if _answers(entry.context.command, cancel)), None)
 
     async def _cancel(self, cancel: Cancel, ws: Any) -> None:
         found = self._find(cancel)
@@ -1324,9 +1355,9 @@ class FermionNode:
                 cancel.step_id,
                 cancel.task_id,
             )
-            await _safe(lambda m: _send_bounded(ws, to_json(m), self._send_timeout), Result.interrupted(cancel))
+            await _safe(lambda m: self._send_on(ws, m), Result.interrupted(cancel))
             return
-        handler, context = found
+        handler, context = found.handler, found.context
         context.cancel = cancel
         context.cancelled.set()
         try:
@@ -1411,6 +1442,7 @@ __all__ = [
     "Command",
     "Done",
     "Error",
+    "FermionClientConfig",
     "FermionMsg",
     "FermionNode",
     "FermionProtocolError",
