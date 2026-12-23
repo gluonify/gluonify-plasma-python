@@ -283,19 +283,23 @@ def _is_relay(principal: Principal, relay_app: str) -> bool:
 
 
 async def _read_body(request: Request) -> bytes | None:
-    """The request body, or None when it is larger than :data:`MAX_BODY_BYTES` (declared or actual)."""
+    """The request body, or None when it is larger than :data:`MAX_BODY_BYTES` (declared, or as soon as it is reached)."""
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
         return None
-    raw = await request.body()
-    return raw if len(raw) <= MAX_BODY_BYTES else None
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > MAX_BODY_BYTES:
+            return None
+        raw += chunk
+    return bytes(raw)
 
 
 def _decode(raw: bytes) -> tuple[dict[str, Any], Response | None]:
     """The JSON-RPC message, or the response to send at once (error, or 202 for a notification)."""
     try:
         message = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply for the parser
         return {}, _error(None, PARSE_ERROR, "parse error")
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return {}, _error(None, INVALID_REQUEST, "not a JSON-RPC 2.0 request")

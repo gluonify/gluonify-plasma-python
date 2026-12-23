@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -199,6 +201,58 @@ def test_limits(client: TestClient, charm: FakeCharm) -> None:
     big = call(client, t, "big").json()["result"]
     assert big["isError"] is True
     assert "256 KiB" in big["content"][0]["text"]
+
+
+def post_chunks(app: FastAPI, token: str, chunks: list[bytes]) -> tuple[int, Any, int]:
+    """``POST /mcp`` without Content-Length, one ASGI message per chunk: the status, the JSON answer, the chunks consumed."""
+    consumed = 0
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal consumed
+        consumed += 1
+        return {"type": "http.request", "body": chunks[consumed - 1], "more_body": consumed < len(chunks)}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"authorization", f"Bearer {token}".encode()), (b"transfer-encoding", b"chunked")],
+        "client": ("127.0.0.1", 1),
+        "server": ("127.0.0.1", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    body = b"".join(m.get("body", b"") for m in sent)
+    return sent[0]["status"], json.loads(body), consumed
+
+
+def test_a_chunked_body_is_read_up_to_the_limit_only(charm: FakeCharm, reg: McpRegistry) -> None:
+    status, answer, consumed = post_chunks(build(charm, reg), prism(charm), [b" " * 1024] * 1000)
+    assert (status, answer) == (413, {"error": "request too large"})
+    assert consumed == mcp_module.MAX_BODY_BYTES // 1024 + 1
+
+
+def test_a_chunked_body_of_exactly_the_limit_is_answered(charm: FakeCharm, reg: McpRegistry) -> None:
+    raw = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize"}).encode().ljust(mcp_module.MAX_BODY_BYTES)
+    chunks = [raw[i : i + 1000] for i in range(0, len(raw), 1000)]
+    status, answer, consumed = post_chunks(build(charm, reg), prism(charm), chunks)
+    assert (status, answer["id"], consumed) == (200, 7, len(chunks))
+
+
+def test_a_deeply_nested_document_is_a_parse_error(client: TestClient, charm: FakeCharm) -> None:
+    h = {"Authorization": f"Bearer {prism(charm)}"}
+    r = client.post("/mcp", content=b"[" * 30_000 + b"]" * 30_000, headers=h)
+    assert r.status_code == 200
+    assert r.json() == {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
 
 
 def test_tool_failures_leak_nothing(client: TestClient, charm: FakeCharm) -> None:
