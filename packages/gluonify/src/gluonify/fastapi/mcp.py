@@ -103,6 +103,11 @@ class McpTool:
         }
 
 
+def _check_json(value: Any) -> None:
+    """ValueError when ``value`` cannot be written as JSON in UTF-8: NaN, an infinity, half of a surrogate pair."""
+    json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 def _size(value: Any) -> int:
     return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
@@ -265,6 +270,7 @@ async def _tools_call(id_: Any, params: Any, registry: McpRegistry, principal: P
         return _tool_error(id_, "the tool failed")
     try:
         data = to_jsonable_python(value)
+        _check_json(data)
     except Exception:
         log.exception("MCP tool %s returned a value that is not serialisable", tool.name)
         return _tool_error(id_, "the tool returned a value that cannot be serialised")
@@ -299,6 +305,7 @@ def _decode(raw: bytes) -> tuple[dict[str, Any], Response | None]:
     """The JSON-RPC message, or the response to send at once (error, or 202 for a notification)."""
     try:
         message = json.loads(raw)
+        _check_json(message)
     except (ValueError, RecursionError):  # RecursionError: nested too deeply for the parser
         return {}, _error(None, PARSE_ERROR, "parse error")
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):

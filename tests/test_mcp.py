@@ -255,6 +255,46 @@ def test_a_deeply_nested_document_is_a_parse_error(client: TestClient, charm: Fa
     assert r.json() == {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
 
 
+LONE = '"\\ud800"'  # half of a surrogate pair: JSON can escape it, UTF-8 cannot carry it
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"raw","arguments":{{"a":{LONE}}}}}}}',
+        f'{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":{LONE}}}}}',
+        f'{{"jsonrpc":"2.0","id":1,"method":{LONE}}}',
+        f'{{"jsonrpc":"2.0","id":{LONE},"method":"initialize"}}',
+        '{"jsonrpc":"2.0","id":NaN,"method":"initialize"}',
+        '{"jsonrpc":"2.0","id":1e999,"method":"initialize"}',
+        '{"jsonrpc":"2.0","id":-Infinity,"method":"initialize"}',
+    ],
+)
+def test_a_message_that_is_not_json_text_is_a_parse_error(client: TestClient, charm: FakeCharm, message: str) -> None:
+    r = client.post("/mcp", content=message.encode(), headers={"Authorization": f"Bearer {prism(charm)}"})
+    assert r.status_code == 200
+    assert r.json() == {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+
+
+def test_a_surrogate_pair_is_accepted(client: TestClient, charm: FakeCharm) -> None:
+    message = '{"jsonrpc":"2.0","id":"\\ud83d\\ude00","method":"initialize"}'
+    r = client.post("/mcp", content=message.encode(), headers={"Authorization": f"Bearer {prism(charm)}"})
+    assert r.json()["id"] == "\U0001f600"
+
+
+@pytest.mark.parametrize(
+    "value", [float("nan"), {"a": [float("inf")]}, "\ud800", {"\ud800": 1}], ids=["nan", "inf", "text", "key"]
+)
+def test_a_tool_value_that_is_not_json_is_a_tool_error(charm: FakeCharm, value: Any) -> None:
+    reg = McpRegistry()
+    reg.tool(name="odd", description="Not JSON.")(lambda: value)
+    r = call(TestClient(build(charm, reg)), prism(charm), "odd")
+    assert r.status_code == 200
+    result = r.json()["result"]
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == "the tool returned a value that cannot be serialised"
+
+
 def test_tool_failures_leak_nothing(client: TestClient, charm: FakeCharm) -> None:
     for name in ("boom", "opaque"):
         r = call(client, prism(charm), name).json()["result"]
