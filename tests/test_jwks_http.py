@@ -144,7 +144,7 @@ def test_a_chunked_document_is_read(serve: Callable[[Reply], Server]) -> None:
 def test_a_dripping_answer_is_cut_at_the_deadline(
     serve: Callable[[Reply], Server], part: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.3, raising=False)
+    monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.3)
 
     def reply(server: Server, connection: socket.socket) -> None:
         if part == "body":
@@ -162,7 +162,7 @@ def test_a_dripping_answer_is_cut_at_the_deadline(
 def test_a_silent_server_is_cut_at_the_deadline(certificate: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The TLS handshake is under the deadline too: this server accepts the connection and never answers."""
     monkeypatch.setenv(tls.CA_FILE_ENV, str(certificate))
-    monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.2)
     with socket.create_server(("127.0.0.1", 0)) as listener:
         url = f"https://127.0.0.1:{listener.getsockname()[1]}/certs"
         with pytest.raises(TimeoutError):
@@ -170,7 +170,7 @@ def test_a_silent_server_is_cut_at_the_deadline(certificate: Path, monkeypatch: 
 
 
 def test_no_operation_starts_after_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.0, raising=False)
+    monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.0)
     with socket.create_server(("127.0.0.1", 0)) as listener:
         url = f"http://127.0.0.1:{listener.getsockname()[1]}/certs"
         with pytest.raises(TimeoutError, match="the deadline of the read is over"):
@@ -178,7 +178,7 @@ def test_no_operation_starts_after_the_deadline(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_an_answer_over_the_size_limit_is_refused(serve: Callable[[Reply], Server], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(charm, "_FETCH_MAX_BYTES", 1000, raising=False)
+    monkeypatch.setattr(charm, "_FETCH_MAX_BYTES", 1000)
     big = json.dumps({"keys": [], "pad": "x" * 1000}).encode()
     server = serve(lambda _, c: c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + big))
     with pytest.raises(ValueError, match="larger than 1000 bytes"):

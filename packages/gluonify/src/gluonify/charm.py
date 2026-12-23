@@ -213,8 +213,10 @@ class CharmVerifier:
     def _load(self) -> dict[str, jwt.PyJWK]:
         doc = self._fetch(self.jwks_url)
         keys: dict[str, jwt.PyJWK] = {}
-        entries = doc.get("keys") if isinstance(doc, Mapping) else None
-        for k in entries if isinstance(entries, list) else []:
+        entries = doc.get("keys", []) if isinstance(doc, Mapping) else []
+        if not isinstance(entries, list):
+            raise ValueError("not a JWKS: keys is not a list")  # a failed read, as a body that is not JSON
+        for k in entries:
             if not isinstance(k, Mapping) or k.get("kty") != "EC" or k.get("use", "sig") != "sig":
                 continue
             try:
@@ -237,12 +239,16 @@ class CharmVerifier:
             elif known is not None and not (flight and self._idle(now)):
                 return known
             elif flight is not None:
-                self._join(flight)
+                if flight.waiting >= _MAX_WAITING:
+                    return self._without_waiting(kid)
+                flight.waiting += 1
         if flight is not None:
             if mine:
                 self._run(flight)
-            else:
-                self._wait(flight)
+            elif not flight.done.wait(_WAIT_SECONDS):
+                with self._lock:
+                    flight.waiting -= 1
+                    return self._without_waiting(kid)
         with self._lock:
             return self._outcome(kid)
 
@@ -251,8 +257,10 @@ class CharmVerifier:
         key = self._keys.get(kid)
         if key is not None:
             return key
-        if self._failure is None:
+        if self._failure is None and self._keys:
             raise InvalidTokenError("unknown signing key")
+        if self._failure is None:  # the first read was interrupted: nothing says that the key is unknown
+            raise KeysUnavailableError("Charm's keys are not known yet", 1)
         why = (
             "Charm published no usable signing key"
             if isinstance(self._failure, _NoUsableKeyError)
@@ -260,24 +268,19 @@ class CharmVerifier:
         )
         raise KeysUnavailableError(why, max(1, math.ceil(self._refresh_at - self._clock()))) from self._failure
 
-    def _join(self, flight: _Flight) -> None:
-        """Counts one more request waiting for the read in progress (under the lock), or refuses it."""
-        if flight.waiting >= _MAX_WAITING:
+    def _without_waiting(self, kid: str) -> jwt.PyJWK:
+        """The key as known before the read in progress ends (under the lock): its age alone never refuses a token."""
+        key = self._keys.get(kid)
+        if key is None:
             raise KeysUnavailableError("Charm's keys are being read", 1)
-        flight.waiting += 1
-
-    def _wait(self, flight: _Flight) -> None:
-        if not flight.done.wait(_WAIT_SECONDS):
-            with self._lock:
-                flight.waiting -= 1
-            raise KeysUnavailableError("Charm's keys are being read", 1)
+        return key
 
     def _too_old(self, now: float) -> bool:
         """Whether the last answer with a usable key is older than the known keys may serve without a newer one."""
         return self._usable_at is not None and now - self._usable_at >= _KEEP_KEYS
 
     def _idle(self, now: float) -> bool:
-        """Whether nothing was read for long: the known keys then wait for the read in progress instead of serving."""
+        """Whether nothing was read for long: a token whose key is known then waits too, a bounded time, for newer keys."""
         return self._too_old(now) and self._attempted_at is not None and now - self._attempted_at >= self._ttl
 
     def _due(self, now: float, known: bool) -> bool:
@@ -318,8 +321,9 @@ class CharmVerifier:
     # ------------------------------------------------------------------ verification
 
     def verify(self, token: str) -> Principal:
-        """Verifies the token and returns its identity.
+        """Verifies the token and returns its identity. May block for a read of the keys: not for an event loop.
 
+        :raises KeysUnavailableError: if the token cannot be judged now (a subclass of the next one: catch it first)
         :raises InvalidTokenError: if the token is refused
         """
         if not token or token.count(".") != 2:

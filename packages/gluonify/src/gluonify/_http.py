@@ -103,10 +103,10 @@ def get(url: str, *, context: ssl.SSLContext | None, seconds: float, max_bytes: 
         if context is None
         else http.client.HTTPSConnection(host, parts.port, context=context)
     )
-    sock = _connect(host, connection.port, deadline)
-    if context is not None:
-        sock = _secure(sock, host, context, deadline)
-    with sock:
+    with (
+        _connect(host, connection.port, deadline) as raw,
+        raw if context is None else _secure(raw, host, context, deadline) as sock,
+    ):
         connection.sock = cast(Any, _TimedSocket(sock, deadline))
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         connection.request("GET", target, headers={"Accept": "application/json", "Connection": "close"})

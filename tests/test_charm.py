@@ -245,7 +245,7 @@ class CountingClock:
 def test_without_any_key_the_waiting_requests_share_one_fetch(
     charm: FakeCharm, down: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 30.0, raising=False)
+    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 30.0)
     slow = SlowCharm(charm)
     slow.slow = True
     charm.down = down
@@ -287,7 +287,7 @@ def test_during_a_long_outage_the_known_keys_serve_while_a_thread_tries_again(ch
 
 
 def test_keys_over_an_hour_old_do_not_serve_during_a_fetch(charm: FakeCharm, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 30.0, raising=False)
+    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 30.0)
     slow = SlowCharm(charm)
     counting = CountingClock(-1)
     v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=counting)
@@ -354,8 +354,8 @@ def test_a_verification_that_cannot_be_made_says_when_to_try_again(charm: FakeCh
 
 
 def test_requests_do_not_pile_up_behind_a_slow_fetch(charm: FakeCharm, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(charm_module, "_MAX_WAITING", 2, raising=False)
-    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 30.0, raising=False)
+    monkeypatch.setattr(charm_module, "_MAX_WAITING", 2)
+    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 30.0)
     slow = SlowCharm(charm)
     counting = CountingClock(-1)
     v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=counting)
@@ -379,7 +379,7 @@ def test_requests_do_not_pile_up_behind_a_slow_fetch(charm: FakeCharm, monkeypat
 
 
 def test_a_request_waits_a_bounded_time_for_the_fetch(charm: FakeCharm, clock: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 0.01)
     slow = SlowCharm(charm)
     slow.slow = True
     v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=clock)
@@ -427,8 +427,6 @@ def test_an_interrupted_fetch_does_not_block_the_next_one(charm: FakeCharm, cloc
 UNUSABLE = [
     pytest.param({"keys": []}, id="empty"),
     pytest.param({}, id="no-keys-member"),
-    pytest.param({"keys": None}, id="null"),
-    pytest.param({"keys": 3}, id="number"),
     pytest.param({"keys": [{"kty": "EC", "kid": "k", "crv": "P-256", "x": 1, "y": [2]}]}, id="malformed-key"),
     pytest.param(["not", "a", "mapping"], id="not-a-mapping"),
     pytest.param({"keys": [{"kty": "RSA", "kid": "r"}]}, id="foreign-type"),
@@ -482,15 +480,92 @@ def test_answers_without_a_usable_key_keep_the_known_keys_one_hour_at_most(charm
         v.verify(signed)
 
 
-def test_an_outage_keeps_the_known_keys_without_limit(charm: FakeCharm, clock: Any) -> None:
-    """Today's rule, plan.md item 21: the maximum age during an outage is a decision of the user."""
-    v = verifier(charm, clock)
+@pytest.mark.parametrize("doc", [None, {"keys": None}, {"keys": 3}], ids=["down", "null", "number"])
+def test_a_failed_read_keeps_the_known_keys_without_limit(charm: FakeCharm, clock: Any, doc: Any) -> None:
+    """Today's rule, plan.md item 21: a maximum age during an outage is a decision of the user."""
+    answers = Answers(charm)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=answers.jwks, clock=clock)
     signed = charm.token()
     v.verify(signed)
-    charm.down = True
+    charm.down = doc is None
+    answers.doc = doc
     for _ in range(3):
         clock.now += 3600
         assert v.verify(signed).subject == "ada"
+    assert charm.fetches == 4
+
+
+def test_after_an_idle_period_a_known_key_is_never_refused_by_a_slow_failing_read(
+    charm: FakeCharm, clock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 0.05)
+    slow = SlowCharm(charm)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=clock)
+    signed = charm.token()
+    v.verify(signed)
+    slow.slow = charm.down = True
+    clock.now += 7200
+    others = charm_module._MAX_WAITING + 3  # more than may wait
+    with ThreadPoolExecutor(others + 1) as pool:
+        try:
+            reading = pool.submit(v.verify, signed)
+            assert slow.started.wait(30)
+            waiting = [pool.submit(v.verify, signed) for _ in range(others)]
+            errors = [w.exception(timeout=30) for w in waiting]  # all answered while the read is still blocked
+            assert not reading.done()
+        finally:
+            slow.release.set()
+        assert reading.result(timeout=30).subject == "ada"
+    assert errors == [None] * others
+    assert charm.fetches == 2
+
+
+def test_a_withdrawn_key_is_refused_30_seconds_and_one_read_after_charm_is_back(charm: FakeCharm, clock: Any) -> None:
+    slow = SlowCharm(charm)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=clock)
+    withdrawn = charm.token()
+    v.verify(withdrawn)
+    charm.down = True
+    clock.now += 301
+    v.verify(withdrawn)  # the attempt that fails
+    charm.down = False  # Charm is back at once, without the key
+    charm.add_key("k2")
+    del charm.keys["k1"]
+    clock.now += 29
+    assert v.verify(withdrawn).subject == "ada"
+    slow.slow = True
+    clock.now += 1
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            reading = pool.submit(v.verify, withdrawn)
+            assert slow.started.wait(30)
+            assert pool.submit(v.verify, withdrawn).result(timeout=30).subject == "ada"
+        finally:
+            slow.release.set()
+        assert str(reading.exception(timeout=30)) == "unknown signing key"
+    with pytest.raises(InvalidTokenError, match="unknown signing key"):
+        v.verify(withdrawn)
+
+
+def test_a_first_read_interrupted_does_not_condemn_the_waiting_tokens(monkeypatch: pytest.MonkeyPatch, charm: FakeCharm) -> None:
+    monkeypatch.setattr(charm_module, "_WAIT_SECONDS", 30.0)
+    release = threading.Event()
+
+    def fetch(_: str) -> dict[str, Any]:
+        assert release.wait(30)
+        raise SystemExit
+
+    counting = CountingClock(2)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=fetch, clock=counting)
+    signed = charm.token()
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            results = [pool.submit(v.verify, signed) for _ in range(2)]
+            assert counting.reached.wait(30)
+        finally:
+            release.set()
+        errors = {type(r.exception(timeout=30)) for r in results}
+    assert errors == {SystemExit, charm_module.KeysUnavailableError}
 
 
 def test_charm_unreachable_from_the_start(charm: FakeCharm) -> None:
