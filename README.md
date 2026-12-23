@@ -38,7 +38,7 @@ The starter application that uses it is [`gluonify-source-python`](https://githu
 | Explicit override (`overrides=`, environment off the platform) | ✅ | `overrides` plays the role of Java system properties: it wins even on the platform |
 | Platform variables (`GLUONIFY_ENVIRONMENT`, `GLUONIFY_REPLICA`, `GLUONIFY_SELF_URL`, `GLUONIFY_NODE_ADDRESS`) | ✅ | |
 | Developer machine (`gluonify login <zone>`, `~/.gluonify`, discovery document `/.well-known/gluonify`, developer token refresh) | ❌ | Java only for now; off the platform, set `GLUONIFY_SERVICE_<APP>_URL` (and a token) by hand |
-| Charm: verification of incoming JWT (ES256 only, `aud`, `iss`, `exp`, `sub`, `roles`) | ✅ | JWKS kept 5 min, refetched for an unknown `kid` (30 s at most), last keys kept during a Charm outage (one attempt every 30 s, requests do not wait for it) or after an answer without a usable key (1 h at most) |
+| Charm: verification of incoming JWT (ES256 only, `aud`, `iss`, `exp`, `sub`, `roles`) | ✅ | JWKS kept 5 min, refetched for an unknown `kid` (30 s at most), last keys kept during a Charm outage, or 1 h after an answer without a usable key; `KeysUnavailableError` (`503`) when a token cannot be judged ([§4](#keys-and-outages)) |
 | Charm: realm of an organization (`GLUONIFY_OIDC_REALM=org-<org>`, injected by Higgs: the keys of that realm) | ✅ unit tests | absent or empty: the platform realm `gluonify`; anything but `gluonify` or `org-<org>` stops `from_env` (`GluonifyServicesError`), never a silent fallback; not yet checked end to end with a Python application of an organization |
 | Charm: issuing tokens, OIDC sign-in of a browser (authorization code + PKCE) | ❌ | the browser side is the `@gluonify/ui` kit; a Python app only verifies |
 | Top: configuration and secrets injected by the node agent (`APP_<KEY>` with `"top": true`, `<KEY>` with a literal `topNamespace`) | ✅ | no network call: Strange writes the keys into the environment before the start |
@@ -91,9 +91,61 @@ if __name__ == "__main__":
 
 ## 4. Charm: incoming tokens
 
-`CharmVerifier.from_env(audience="gluonify-shop")` builds the verifier of the platform: JWKS at `GLUONIFY_SERVICE_CHARM_URL` + `/realms/<realm>/protocol/openid-connect/certs` (`charm.certs_path(realm)`), where the realm is `GLUONIFY_OIDC_REALM` (`org-<org>` for an application of an organization, injected by Higgs; `gluonify` when absent or empty; any other name than `gluonify` or `org-<org>`, the realms Charm serves, raises `GluonifyServicesError`), issuer `GLUONIFY_OIDC_ISSUER`, audience `GLUONIFY_OIDC_AUDIENCE` (injected by Higgs with the sign-in client of the application; the `audience` argument is only the default). `verify(token)` returns a `Principal` (`subject`, `roles`, `claims`, `organization`) or raises `InvalidTokenError`. Only **ES256** is accepted (`none`, `HS256` refused), `exp` and `sub` are required, 30 s of leeway.
+`CharmVerifier.from_env(audience="gluonify-shop")` builds the verifier of the platform: JWKS at `GLUONIFY_SERVICE_CHARM_URL` + `/realms/<realm>/protocol/openid-connect/certs` (`charm.certs_path(realm)`), where the realm is `GLUONIFY_OIDC_REALM` (`org-<org>` for an application of an organization, injected by Higgs; `gluonify` when absent or empty; any other name than `gluonify` or `org-<org>`, the realms Charm serves, raises `GluonifyServicesError`), issuer `GLUONIFY_OIDC_ISSUER`, audience `GLUONIFY_OIDC_AUDIENCE` (injected by Higgs with the sign-in client of the application; the `audience` argument is only the default). `verify(token)` returns a `Principal` (`subject`, `roles`, `claims`, `organization`) or raises `InvalidTokenError` (the token is refused) or its subclass `KeysUnavailableError` (the token cannot be judged now, [below](#keys-and-outages)). Only **ES256** is accepted (`none`, `HS256` refused), `exp` and `sub` are required, 30 s of leeway.
 
-**Keys and outages.** The JWKS is read again after 5 minutes, or for an unknown `kid`, by one thread at a time; an attempt that fails is not repeated for 30 s. A token whose key is known is verified without waiting for that read; a token whose key is not known, or any token when the last usable answer is over 1 hour old, waits for the read in progress. When the read fails (Charm down, HTTP error, not JSON) the known keys stay until an answer has a usable key. When Charm answers without any usable key (empty set, foreign key types), which it never does on purpose since the current key is always published, the known keys stay **1 hour** at most after the last usable answer (how long Charm itself publishes a retired key), then every token is refused. An answer with at least one usable key replaces the whole set: a key it no longer holds is refused from then on. Until a first set of keys is read, tokens are refused, the requests waiting share one read, and the next request tries again at once.
+### Keys and outages
+
+The keys (JWKS) are read again after 5 minutes, or for an unknown `kid`, by one thread at a time. What a token gets:
+
+| Situation | Its key is known | Its key is not known |
+|---|---|---|
+| a read is in progress | verified at once. After an idle period (keys over 1 hour old, no attempt for 5 minutes) it first waits for the read, 1 s at most and 16 requests at most, then is verified with the known key | waits 1 s at most, 16 requests at most; then `KeysUnavailableError` |
+| Charm cannot be read: network, HTTP error (`404` included), a body that is not a JWKS (not JSON, `{"keys": null}`) | verified, **without limit of time** | `KeysUnavailableError` |
+| Charm answers a JWKS without any usable key (`{"keys": []}`, foreign key types) | verified until the last usable answer is **1 hour** old; the next such answer then erases the keys: `KeysUnavailableError` | `KeysUnavailableError` |
+| Charm answers at least one usable key | the whole set is replaced: a key it no longer holds is refused | `InvalidTokenError` |
+
+- **Attempts**: after a failed one, the next waits 30 s while keys are known, 1 s while none is known.
+- **A read** takes 5 s and 1 MiB at most (connection, TLS, headers and body together). The resolution of Charm's name is not under that limit: a slow resolver holds the one thread that reads, the others wait as in the table.
+- **A withdrawn key** keeps serving while a read is in progress, and up to 30 s after Charm is back from an outage: it is refused at the latest 30 s plus one read later, when requests arrive. With Charm healthy, that is 5 minutes plus one read.
+- **Clock**: the ages use a monotonic clock, so setting the machine's time does not change them. On Linux the time a machine is suspended does not count: after it wakes up, the 5 minutes, 30 s and 1 hour above resume where they were. `exp` and `nbf` always use the system's time.
+- `verify` may block for a read or a wait: call it from a worker thread, not from an event loop. `gluonify.fastapi` does.
+
+**When a token cannot be judged** (changed on 2026-12-23): `verify` raises `KeysUnavailableError`, with `retry_after` in seconds, instead of a plain `InvalidTokenError`. The token may be good; its owner must keep it and try again.
+
+- With `gluonify.fastapi` (`current_principal`, `optional_principal`, `require_roles`, `/mcp`) there is nothing to do: it answers `503` with `Retry-After`, where it answered `401`. A token refused on its own merits stays `401`. A client that signs in again on `401` should try again later on `503`.
+- An application that calls `verify` itself must catch `KeysUnavailableError` **first**. It is a subclass of `InvalidTokenError`: with `except InvalidTokenError` alone, or placed before, the application still answers `401` for an outage of Charm.
+
+```python
+from gluonify import InvalidTokenError, KeysUnavailableError
+
+try:
+    principal = verifier.verify(token)
+except KeysUnavailableError as e:  # before InvalidTokenError
+    return 503, {"Retry-After": str(e.retry_after)}
+except InvalidTokenError:
+    return 401, {"WWW-Authenticate": "Bearer"}
+```
+
+**Proxies and redirects** (changed on 2026-12-23): the keys are read directly at Charm's address; `HTTP_PROXY` and `HTTPS_PROXY` are no longer used and a redirect is a failed read. On the platform nothing changes, the address is internal. An application that reaches Charm through a proxy (a developer's machine) sees `503` on every request; it gives its own read, which then sets its own limits:
+
+```python
+import json
+import urllib.request
+
+from gluonify import CharmVerifier
+from gluonify.fastapi import GluonifyAuth, create_app
+from gluonify.tls import client_context
+
+
+def fetch(url: str) -> dict:
+    handlers = [urllib.request.ProxyHandler(), urllib.request.HTTPSHandler(context=client_context())]
+    with urllib.request.build_opener(*handlers).open(url, timeout=5) as answer:  # uses HTTPS_PROXY
+        return json.load(answer)
+
+
+auth = GluonifyAuth(lambda: CharmVerifier.from_env(audience="gluonify-shop", fetch=fetch))
+app = create_app("shop", audience="gluonify-shop", auth=auth)
+```
 
 ## 5. Top: configuration and secrets
 
@@ -143,7 +195,7 @@ The driver refuses a custom CA with a `+s` scheme, hence `encrypted=True` with `
 `create_app(title, audience=..., version=..., services=..., dev_identity=...)` returns a FastAPI application with:
 
 - `app.state.gluonify` (`GluonifyServices`), `app.state.top` (`Top`), `app.state.health` (`Health`), `app.state.gluonify_auth` (`GluonifyAuth`, the Charm verifier being built on the **first** authenticated request, so the app starts even if Charm is not ready);
-- dependencies `require_roles("a", "b")` (403 `missing role: …`), `current_principal` (401 with `WWW-Authenticate: Bearer`), `optional_principal`; 503 when Charm is not granted;
+- dependencies `require_roles("a", "b")` (403 `missing role: …`), `current_principal` (401 with `WWW-Authenticate: Bearer`), `optional_principal`; 503 when Charm is not granted, and 503 with `Retry-After` when its keys cannot be read;
 - health `/health`, `/health/live`, `/health/ready`: `app.state.health.readiness("store", check)`, a check returning `bool` or `(bool, data)`;
 - OpenAPI `/openapi.json`, Swagger UI `/docs` (FastAPI's conventional paths: `/q/` belongs to Quarkus; no ReDoc). On the platform (`GLUONIFY_ENVIRONMENT` set) Swagger UI is **read-only**, as for the Quarkus services in production: no Authorize, no Try it out, every request but the contract refused (`swagger_read_only=False` or `True` overrides; `docs_url`/`openapi_url` move them). In PRD the Higgs ingress blocks `/docs` and `/openapi.json` of a Python app on public routes, like `/q/openapi` (an operator can reopen them per route with `allowManagementPaths`); the console reads the contract through Higgs; errors `{"error": "…"}`; an invalid body is a 400 `{"error": "invalid body", "violations": [{"field", "message"}]}`.
 
@@ -267,18 +319,18 @@ async def reset_cache() -> str:
 |---|---|
 | `initialize` | `protocolVersion` (the client's when it is `2025-06-18`, `2025-03-26` or `2024-11-05`, else `2025-06-18`), `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` |
 | `tools/list` | `{"tools": [{"name", "description", "inputSchema", "annotations": {"readOnlyHint": !write}, "write": bool}]}` sorted by name |
-| `tools/call` `{"name", "arguments"}` | `{"content": [{"type": "text", "text": ...}], "structuredContent"?: {...}, "isError": false}`; a tool failure or a response over the limit is `"isError": true` with a generic text |
+| `tools/call` `{"name", "arguments"}` | `{"content": [{"type": "text", "text": ...}], "structuredContent"?: {...}, "isError": false}`; a tool failure, a value that is not JSON (`NaN`, half of a surrogate pair) or a response over the limit is `"isError": true` with a generic text |
 | message without `id` (notification) | `202`, empty body |
 | unknown method | JSON-RPC error `-32601` |
 | invalid params: missing or non-string `name`, `arguments` not an object, **unknown tool**, arguments invalid for the model, arguments over 64 KiB | JSON-RPC error `-32602` |
-| not JSON (or nested too deeply to be parsed) / not a JSON-RPC 2.0 request | `-32700` / `-32600` |
+| not JSON (also: nested too deeply, `NaN` or an infinite number, half of a surrogate pair) / not a JSON-RPC 2.0 request | `-32700` / `-32600` |
 | body over 68 KiB (64 KiB + envelope) | HTTP `413` `{"error": "request too large"}`; without `Content-Length` the body is read up to the limit, no further |
 
 Errors of JSON-RPC are HTTP 200 with an `error` object; authentication and rights are HTTP errors (below).
 
 **Limits** (constants of `gluonify.fastapi.mcp`, same as Prism and the Java helper): tool name `[a-z][a-z0-9_]{0,40}`; at most **50** tools; input schema at most **16 KiB**; arguments at most **64 KiB**; response at most **256 KiB**. The first three are checked **at declaration** (`ValueError`, so the application does not start with an invalid tool); a name declared twice is refused too.
 
-**Caller identity.** Prism calls with the existing **application-to-service Charm token** (ES256, JWKS, audience of the application), no new header (app-mcp.md decision 3). `POST /mcp` uses the application's `GluonifyAuth` (the dependency `current_principal`): `401` `{"error": ...}` with `WWW-Authenticate: Bearer` without a valid token (missing, bad signature, wrong audience, expired); `503` when Charm is not granted. **Only the relay may call**: on top of that check, the token must carry the claims Higgs puts in application-to-service tokens, `gluonify_kind` = `service` and `gluonify_app` = `prism` (configurable: `mcp_router(relay_app="prism")`, `create_app(..., mcp_relay_app=...)`). Any other valid token (a customer's user token for the same audience, another application's service token, a node token) is `403` `{"error": "only the platform's relay (Prism) may call /mcp"}`; 401 stays for a missing or invalid token. Prism's token may list and call **read** tools. A tool declared `write=True` needs the role **`gluonify:mcp:write`** (`gluonify.fastapi.WRITE_ROLE`) in the `roles` claim of the token: `403` `{"error": "missing role: gluonify:mcp:write"}` otherwise, before the tool runs. That role is the choice of this SDK (app-mcp.md fixes none): Prism puts it in the token of a call it relays for an **approved** write proposal (decision 4), and in no other token. The Java helper must use the same role and the same `403`. Prism's token never reaches the application as the AI's token: the application only sees Prism's own identity, and the response is untrusted data for Prism (it never interprets it).
+**Caller identity.** Prism calls with the existing **application-to-service Charm token** (ES256, JWKS, audience of the application), no new header (app-mcp.md decision 3). `POST /mcp` uses the application's `GluonifyAuth` (the dependency `current_principal`): `401` `{"error": ...}` with `WWW-Authenticate: Bearer` without a valid token (missing, bad signature, wrong audience, expired); `503` when Charm is not granted or its keys cannot be read (`Retry-After`). **Only the relay may call**: on top of that check, the token must carry the claims Higgs puts in application-to-service tokens, `gluonify_kind` = `service` and `gluonify_app` = `prism` (configurable: `mcp_router(relay_app="prism")`, `create_app(..., mcp_relay_app=...)`). Any other valid token (a customer's user token for the same audience, another application's service token, a node token) is `403` `{"error": "only the platform's relay (Prism) may call /mcp"}`; 401 stays for a missing or invalid token. Prism's token may list and call **read** tools. A tool declared `write=True` needs the role **`gluonify:mcp:write`** (`gluonify.fastapi.WRITE_ROLE`) in the `roles` claim of the token: `403` `{"error": "missing role: gluonify:mcp:write"}` otherwise, before the tool runs. That role is the choice of this SDK (app-mcp.md fixes none): Prism puts it in the token of a call it relays for an **approved** write proposal (decision 4), and in no other token. The Java helper must use the same role and the same `403`. Prism's token never reaches the application as the AI's token: the application only sees Prism's own identity, and the response is untrusted data for Prism (it never interprets it).
 
 **Exposure.** `/mcp` is meant for the **internal listener** only; Higgs blocks it at the public ingress in PRD (`ManagementPaths`, like `/health/`), nothing to configure here. It is not in the OpenAPI contract.
 
@@ -315,7 +367,7 @@ There is nothing to configure on the platform. Variables read:
 
 ```bash
 uv sync                    # Python 3.13 (.python-version), gluonify[fastapi] in editable mode, dev group
-uv run pytest --cov        # 292 tests (test_lint runs ruff check: a violation fails the tests), coverage >= 99 % required (ratchet, gluonify-plasma README "Quality gates")
+uv run pytest --cov        # the whole suite (test_lint runs ruff check: a violation fails the tests), coverage >= 99 % required (ratchet, gluonify-plasma README "Quality gates")
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                # strict
 uv build --package gluonify  # dist/gluonify-*.whl and sdist
