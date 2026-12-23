@@ -163,17 +163,18 @@ def test_a_silent_server_is_cut_at_the_deadline(certificate: Path, monkeypatch: 
     """The TLS handshake is under the deadline too: this server accepts the connection and never answers."""
     monkeypatch.setenv(tls.CA_FILE_ENV, str(certificate))
     monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.2, raising=False)
-    with socket.create_server(("127.0.0.1", 0)) as listener, pytest.raises(TimeoutError):
-        charm._http_fetch(f"https://127.0.0.1:{listener.getsockname()[1]}/certs")
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        url = f"https://127.0.0.1:{listener.getsockname()[1]}/certs"
+        with pytest.raises(TimeoutError):
+            charm._http_fetch(url)
 
 
 def test_no_operation_starts_after_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(charm, "_FETCH_SECONDS", 0.0, raising=False)
-    with (
-        socket.create_server(("127.0.0.1", 0)) as listener,
-        pytest.raises(TimeoutError, match="the deadline of the read is over"),
-    ):
-        charm._http_fetch(f"http://127.0.0.1:{listener.getsockname()[1]}/certs")
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/certs"
+        with pytest.raises(TimeoutError, match="the deadline of the read is over"):
+            charm._http_fetch(url)
 
 
 def test_an_answer_over_the_size_limit_is_refused(serve: Callable[[Reply], Server], monkeypatch: pytest.MonkeyPatch) -> None:
