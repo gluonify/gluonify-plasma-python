@@ -20,13 +20,13 @@ import json
 import re
 import threading
 import time
-import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 import jwt
 
+from . import _http
 from .services import GluonifyServices, GluonifyServicesError, defaults
 from .tls import client_context
 
@@ -53,6 +53,9 @@ _REALM = re.compile(r"gluonify|org-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
 # After the last answer with a usable key, how long the known keys serve during a read, or after an answer without a usable
 # key: Charm itself publishes a retired key as long (key-retention, 1 h).
 _KEEP_KEYS = 3600.0
+# One read of the JWKS: connection, TLS handshake, headers and body together; a real key set is a few hundred bytes.
+_FETCH_SECONDS = 5.0
+_FETCH_MAX_BYTES = 1024 * 1024
 
 JwksFetcher = Callable[[str], Mapping[str, Any]]
 
@@ -95,10 +98,9 @@ def certs_path(realm: str = PLATFORM_REALM) -> str:
 def _http_fetch(url: str) -> Mapping[str, Any]:
     if not url.startswith(("https://", "http://")):
         raise GluonifyServicesError(f"the JWKS address must be http(s): {url}")
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})  # noqa: S310 (scheme checked above)
     context = client_context() if url.startswith("https://") else None
-    with urllib.request.urlopen(req, timeout=5, context=context) as r:  # noqa: S310
-        data: Mapping[str, Any] = json.loads(r.read().decode("utf-8"))
+    body = _http.get(url, context=context, seconds=_FETCH_SECONDS, max_bytes=_FETCH_MAX_BYTES)
+    data: Mapping[str, Any] = json.loads(body.decode("utf-8"))
     return data
 
 

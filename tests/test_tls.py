@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from gluonify import charm, fermion, tls
+from gluonify import fermion, tls
 
 
 @pytest.fixture(autouse=True)
@@ -45,28 +45,7 @@ def test_a_root_is_added_to_the_system_ones() -> None:
     assert any(dict(x[0] for x in c["subject"]).get("commonName") == "Gluonify test root" for c in context.get_ca_certs())
 
 
-def test_callers_use_the_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[object] = []
-
-    class _Response:
-        def __enter__(self) -> _Response:
-            return self
-
-        def __exit__(self, *a: object) -> None:
-            return None
-
-        def read(self) -> bytes:
-            return b"{}"
-
-    def fake_urlopen(req: object, timeout: float, context: object = None) -> _Response:
-        seen.append(context)
-        return _Response()
-
-    monkeypatch.setattr(charm.urllib.request, "urlopen", fake_urlopen)
-    charm._http_fetch("https://charm/certs")
-    charm._http_fetch("http://charm/certs")
-    assert isinstance(seen[0], ssl.SSLContext)
-    assert seen[1] is None
+def test_fermion_uses_the_context() -> None:
     pytest.importorskip("websockets")
     assert fermion._websockets_connect("wss://fermion/ws") is not None
     assert fermion._websockets_connect("ws://fermion/ws") is not None

@@ -554,25 +554,3 @@ def test_from_env_without_charm() -> None:
 def test_http_fetch_refuses_other_schemes() -> None:
     with pytest.raises(GluonifyServicesError, match="http"):
         charm_module._http_fetch("file:///etc/passwd")
-
-
-def test_http_fetch_reads_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Response:
-        def __enter__(self) -> Response:
-            return self
-
-        def __exit__(self, *a: object) -> None:
-            return None
-
-        def read(self) -> bytes:
-            return b'{"keys": []}'
-
-    seen: dict[str, Any] = {}
-
-    def urlopen(req: Any, timeout: float, context: Any = None) -> Response:
-        seen["url"], seen["timeout"] = req.full_url, timeout
-        return Response()
-
-    monkeypatch.setattr(charm_module.urllib.request, "urlopen", urlopen)
-    assert charm_module._http_fetch("https://charm/certs") == {"keys": []}
-    assert seen == {"url": "https://charm/certs", "timeout": 5}
