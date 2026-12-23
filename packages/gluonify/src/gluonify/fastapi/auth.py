@@ -3,7 +3,7 @@
 ``require_roles("source:read")`` is a FastAPI dependency: it reads ``Authorization: Bearer <token>``, verifies the token
 with Charm (:class:`gluonify.CharmVerifier`, built on first use from the environment) and checks the roles of the
 ``roles`` claim. Answers: 401 without a valid token (``WWW-Authenticate: Bearer``), 403 without a required role, 503
-when Charm is not available to the application. Errors are ``{"error": "..."}``.
+when Charm is not available to the application or its keys cannot be read (``Retry-After``). Errors are ``{"error": "..."}``.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from gluonify import CharmVerifier, GluonifyServicesError, InvalidTokenError, Principal
+from gluonify import CharmVerifier, GluonifyServicesError, InvalidTokenError, KeysUnavailableError, Principal
 
 __all__ = ["GluonifyAuth", "current_principal", "optional_principal", "require_roles"]
 
@@ -67,6 +67,8 @@ class GluonifyAuth:
             raise HTTPException(503, f"authentication unavailable: {e}") from e
         try:
             return verifier.verify(token.strip())
+        except KeysUnavailableError as e:  # the token is not at fault: the caller keeps it and tries again
+            raise HTTPException(503, f"authentication unavailable: {e}", headers={"Retry-After": str(e.retry_after)}) from e
         except InvalidTokenError as e:
             raise _unauthorized(str(e)) from e
 

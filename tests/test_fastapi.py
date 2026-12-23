@@ -83,6 +83,26 @@ def test_charm_unavailable_is_503(charm: FakeCharm) -> None:
     assert r.status_code == 503
 
 
+def test_keys_that_cannot_be_read_are_503_and_a_refused_token_401(charm: FakeCharm) -> None:
+    c = TestClient(build(charm))
+    charm.down = True
+    for path in ("/me", "/maybe"):
+        r = c.get(path, headers=bearer(charm.token()))
+        assert r.status_code == 503
+        assert r.headers["retry-after"] == "1"
+        assert "www-authenticate" not in r.headers
+        assert r.json() == {"error": "authentication unavailable: Charm's keys are not reachable (OSError)"}
+    assert c.get("/me", headers=bearer("x.y.z")).status_code == 401  # refused on its own merits, Charm down or not
+
+
+def test_an_unknown_key_is_401_when_charm_answers(charm: FakeCharm) -> None:
+    other = FakeCharm(kid="k9")
+    r = TestClient(build(charm)).get("/me", headers=bearer(other.token()))
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"] == "Bearer"
+    assert "retry-after" not in r.headers
+
+
 def test_verifier_built_once(charm: FakeCharm) -> None:
     built: list[int] = []
 

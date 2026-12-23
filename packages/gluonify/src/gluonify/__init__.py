@@ -1,6 +1,6 @@
 """The Gluonify Python SDK: platform services with no configuration (discovery, Charm, Top)."""
 
-from .charm import CharmVerifier, InvalidTokenError, Principal
+from .charm import CharmVerifier, InvalidTokenError, KeysUnavailableError, Principal
 from .services import (
     Endpoint,
     GluonifyServices,
@@ -23,6 +23,7 @@ __all__ = [
     "GluonifyServices",
     "GluonifyServicesError",
     "InvalidTokenError",
+    "KeysUnavailableError",
     "Principal",
     "Secret",
     "Source",
