@@ -38,7 +38,7 @@ The starter application that uses it is [`gluonify-source-python`](https://githu
 | Explicit override (`overrides=`, environment off the platform) | ✅ | `overrides` plays the role of Java system properties: it wins even on the platform |
 | Platform variables (`GLUONIFY_ENVIRONMENT`, `GLUONIFY_REPLICA`, `GLUONIFY_SELF_URL`, `GLUONIFY_NODE_ADDRESS`) | ✅ | |
 | Developer machine (`gluonify login <zone>`, `~/.gluonify`, discovery document `/.well-known/gluonify`, developer token refresh) | ❌ | Java only for now; off the platform, set `GLUONIFY_SERVICE_<APP>_URL` (and a token) by hand |
-| Charm: verification of incoming JWT (ES256 only, `aud`, `iss`, `exp`, `sub`, `roles`) | ✅ | JWKS kept 5 min, refetched for an unknown `kid` (30 s at most), last keys kept during a Charm outage |
+| Charm: verification of incoming JWT (ES256 only, `aud`, `iss`, `exp`, `sub`, `roles`) | ✅ | JWKS kept 5 min, refetched for an unknown `kid` (30 s at most), last keys kept during a Charm outage (one attempt every 30 s, requests do not wait for it) or after an answer without a usable key (1 h at most) |
 | Charm: realm of an organization (`GLUONIFY_OIDC_REALM=org-<org>`, injected by Higgs: the keys of that realm) | ✅ unit tests | absent or empty: the platform realm `gluonify`; anything but `gluonify` or `org-<org>` stops `from_env` (`GluonifyServicesError`), never a silent fallback; not yet checked end to end with a Python application of an organization |
 | Charm: issuing tokens, OIDC sign-in of a browser (authorization code + PKCE) | ❌ | the browser side is the `@gluonify/ui` kit; a Python app only verifies |
 | Top: configuration and secrets injected by the node agent (`APP_<KEY>` with `"top": true`, `<KEY>` with a literal `topNamespace`) | ✅ | no network call: Strange writes the keys into the environment before the start |
@@ -92,6 +92,8 @@ if __name__ == "__main__":
 ## 4. Charm: incoming tokens
 
 `CharmVerifier.from_env(audience="gluonify-shop")` builds the verifier of the platform: JWKS at `GLUONIFY_SERVICE_CHARM_URL` + `/realms/<realm>/protocol/openid-connect/certs` (`charm.certs_path(realm)`), where the realm is `GLUONIFY_OIDC_REALM` (`org-<org>` for an application of an organization, injected by Higgs; `gluonify` when absent or empty; any other name than `gluonify` or `org-<org>`, the realms Charm serves, raises `GluonifyServicesError`), issuer `GLUONIFY_OIDC_ISSUER`, audience `GLUONIFY_OIDC_AUDIENCE` (injected by Higgs with the sign-in client of the application; the `audience` argument is only the default). `verify(token)` returns a `Principal` (`subject`, `roles`, `claims`, `organization`) or raises `InvalidTokenError`. Only **ES256** is accepted (`none`, `HS256` refused), `exp` and `sub` are required, 30 s of leeway.
+
+**Keys and outages.** The JWKS is read again after 5 minutes, or for an unknown `kid`, by one thread at a time; an attempt that fails is not repeated for 30 s. A token whose key is known is verified without waiting for that read; a token whose key is not known, or any token when the last usable answer is over 1 hour old, waits for the read in progress. When the read fails (Charm down, HTTP error, not JSON) the known keys stay until an answer has a usable key. When Charm answers without any usable key (empty set, foreign key types), which it never does on purpose since the current key is always published, the known keys stay **1 hour** at most after the last usable answer (how long Charm itself publishes a retired key), then every token is refused. An answer with at least one usable key replaces the whole set: a key it no longer holds is refused from then on. Until a first set of keys is read, tokens are refused, the requests waiting share one read, and the next request tries again at once.
 
 ## 5. Top: configuration and secrets
 
@@ -269,8 +271,8 @@ async def reset_cache() -> str:
 | message without `id` (notification) | `202`, empty body |
 | unknown method | JSON-RPC error `-32601` |
 | invalid params: missing or non-string `name`, `arguments` not an object, **unknown tool**, arguments invalid for the model, arguments over 64 KiB | JSON-RPC error `-32602` |
-| not JSON / not a JSON-RPC 2.0 request | `-32700` / `-32600` |
-| body over 68 KiB (64 KiB + envelope) | HTTP `413` `{"error": "request too large"}` |
+| not JSON (or nested too deeply to be parsed) / not a JSON-RPC 2.0 request | `-32700` / `-32600` |
+| body over 68 KiB (64 KiB + envelope) | HTTP `413` `{"error": "request too large"}`; without `Content-Length` the body is read up to the limit, no further |
 
 Errors of JSON-RPC are HTTP 200 with an `error` object; authentication and rights are HTTP errors (below).
 

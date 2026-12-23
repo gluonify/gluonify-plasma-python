@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import jwt
@@ -129,6 +131,235 @@ def test_charm_outage_keeps_the_last_keys(charm: FakeCharm, clock: Any) -> None:
     charm.down = True
     clock.now += 400
     assert v.verify(charm.token()).subject == "ada"
+
+
+def test_an_outage_costs_one_fetch_per_interval_not_one_per_request(charm: FakeCharm, clock: Any) -> None:
+    v = verifier(charm, clock)
+    signed = charm.token()
+    v.verify(signed)
+    charm.down = True
+    clock.now += 301
+    for _ in range(5):
+        assert v.verify(signed).subject == "ada"
+    assert charm.fetches == 2  # the first read, then one attempt
+    clock.now += 31
+    for _ in range(5):
+        v.verify(signed)
+    assert charm.fetches == 3
+
+
+def test_unknown_keys_during_an_outage_share_the_same_attempt(charm: FakeCharm, clock: Any) -> None:
+    v = verifier(charm, clock)
+    v.verify(charm.token())
+    charm.add_key("k2")
+    charm.down = True
+    clock.now += 301
+    signed = charm.token(kid="k2")
+    for _ in range(3):
+        with pytest.raises(InvalidTokenError, match="unknown signing key"):
+            v.verify(signed)
+    assert charm.fetches == 2
+    charm.down = False
+    clock.now += 31
+    assert v.verify(signed).subject == "ada"
+
+
+def test_a_key_withdrawn_during_an_outage_is_refused_at_the_next_attempt(charm: FakeCharm, clock: Any) -> None:
+    v = verifier(charm, clock)
+    withdrawn = charm.token()
+    v.verify(withdrawn)
+    charm.down = True
+    clock.now += 301
+    v.verify(withdrawn)
+    charm.down = False
+    charm.add_key("k2")
+    del charm.keys["k1"]
+    clock.now += 31
+    with pytest.raises(InvalidTokenError, match="unknown signing key"):
+        v.verify(withdrawn)
+
+
+def test_a_ttl_shorter_than_the_refetch_interval_is_honoured(charm: FakeCharm, clock: Any) -> None:
+    v = verifier(charm, clock, ttl=10.0)
+    v.verify(charm.token())
+    clock.now += 11
+    v.verify(charm.token())
+    assert charm.fetches == 2
+
+
+class SlowCharm:
+    """Wraps the JWKS read: once ``slow`` is set, a read waits for ``release`` (never a sleep)."""
+
+    def __init__(self, charm: FakeCharm) -> None:
+        self.charm = charm
+        self.slow = False
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def jwks(self, url: str) -> dict[str, Any]:
+        if self.slow:
+            self.started.set()
+            assert self.release.wait(30)
+        return self.charm.jwks(url)
+
+
+def test_known_keys_serve_while_another_thread_fetches(charm: FakeCharm, clock: Any) -> None:
+    slow = SlowCharm(charm)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=clock)
+    signed = charm.token()
+    v.verify(signed)
+    slow.slow = True
+    clock.now += 301
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            fetching = pool.submit(v.verify, signed)
+            assert slow.started.wait(30)
+            assert pool.submit(v.verify, signed).result(timeout=3).subject == "ada"
+            assert not fetching.done()
+        finally:
+            slow.release.set()
+        assert fetching.result(timeout=30).subject == "ada"
+    assert charm.fetches == 2
+
+
+class CountingClock:
+    """A fixed clock that tells when it was read ``expected`` times: that many verifications reached the keys."""
+
+    def __init__(self, expected: int) -> None:
+        self.now = 1000.0
+        self.left = expected
+        self.reached = threading.Event()
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            self.left -= 1
+            if self.left == 0:
+                self.reached.set()
+        return self.now
+
+
+@pytest.mark.parametrize("down", [True, False])
+def test_without_any_key_the_waiting_requests_share_one_fetch(charm: FakeCharm, down: bool) -> None:
+    slow = SlowCharm(charm)
+    slow.slow = True
+    charm.down = down
+    counting = CountingClock(5)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=counting)
+    signed = charm.token()
+    with ThreadPoolExecutor(5) as pool:
+        try:
+            results = [pool.submit(v.verify, signed) for _ in range(5)]
+            assert counting.reached.wait(30)
+        finally:
+            slow.release.set()
+        errors = [r.exception(timeout=30) for r in results]
+    assert charm.fetches == 1
+    if down:
+        assert [str(e) for e in errors] == ["Charm's keys are not reachable (OSError)"] * 5
+    else:
+        assert errors == [None] * 5
+
+
+def test_keys_over_an_hour_old_do_not_serve_during_a_fetch(charm: FakeCharm) -> None:
+    slow = SlowCharm(charm)
+    counting = CountingClock(-1)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=slow.jwks, clock=counting)
+    withdrawn = charm.token()
+    v.verify(withdrawn)
+    charm.add_key("k2")
+    del charm.keys["k1"]
+    slow.slow = True
+    counting.now += 3600  # an idle application: nothing was read meanwhile
+    counting.left = 2
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            results = [pool.submit(v.verify, withdrawn) for _ in range(2)]
+            assert counting.reached.wait(30)
+        finally:
+            slow.release.set()
+        errors = [r.exception(timeout=30) for r in results]
+    assert [str(e) for e in errors] == ["unknown signing key"] * 2
+    assert charm.fetches == 2
+
+
+def test_without_any_key_the_next_request_tries_again_at_once(charm: FakeCharm, clock: Any) -> None:
+    v = verifier(charm, clock)
+    signed = charm.token()
+    charm.down = True
+    with pytest.raises(InvalidTokenError, match="not reachable"):
+        v.verify(signed)
+    charm.down = False
+    assert v.verify(signed).subject == "ada"
+
+
+def test_an_interrupted_fetch_does_not_block_the_next_one(charm: FakeCharm, clock: Any) -> None:
+    interrupted = [True]
+
+    def fetch(url: str) -> dict[str, Any]:
+        if interrupted.pop() if interrupted else False:
+            raise KeyboardInterrupt
+        return charm.jwks(url)
+
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=fetch, clock=clock)
+    signed = charm.token()
+    with pytest.raises(KeyboardInterrupt):
+        v.verify(signed)
+    assert v.verify(signed).subject == "ada"
+
+
+UNUSABLE = [
+    pytest.param({"keys": []}, id="empty"),
+    pytest.param({}, id="no-keys-member"),
+    pytest.param(["not", "a", "mapping"], id="not-a-mapping"),
+    pytest.param({"keys": [{"kty": "RSA", "kid": "r"}]}, id="foreign-type"),
+]
+
+
+class Answers:
+    """A JWKS read that gives ``doc`` when set, else the keys of ``charm``."""
+
+    def __init__(self, charm: FakeCharm) -> None:
+        self.charm = charm
+        self.doc: Any = None
+
+    def jwks(self, url: str) -> Any:
+        real = self.charm.jwks(url)
+        return real if self.doc is None else self.doc
+
+
+@pytest.mark.parametrize("doc", UNUSABLE)
+def test_an_answer_without_a_usable_key_keeps_the_known_keys(charm: FakeCharm, clock: Any, doc: Any) -> None:
+    answers = Answers(charm)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=answers.jwks, clock=clock)
+    signed = charm.token()
+    v.verify(signed)
+    answers.doc = doc
+    clock.now += 301
+    for _ in range(3):
+        assert v.verify(signed).subject == "ada"
+    assert charm.fetches == 2
+    # one usable key is enough for the withdrawal of the others
+    answers.doc = None
+    charm.add_key("k2")
+    del charm.keys["k1"]
+    clock.now += 31
+    with pytest.raises(InvalidTokenError, match="unknown signing key"):
+        v.verify(signed)
+    assert v.verify(charm.token(kid="k2")).subject == "ada"
+
+
+def test_answers_without_a_usable_key_keep_the_known_keys_one_hour_at_most(charm: FakeCharm, clock: Any) -> None:
+    answers = Answers(charm)
+    v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=answers.jwks, clock=clock)
+    signed = charm.token()
+    v.verify(signed)
+    answers.doc = {"keys": []}
+    clock.now += 3599
+    assert v.verify(signed).subject == "ada"
+    clock.now += 31
+    with pytest.raises(InvalidTokenError, match="unknown signing key"):
+        v.verify(signed)
 
 
 def test_charm_unreachable_from_the_start(charm: FakeCharm) -> None:

@@ -11,6 +11,7 @@ Zero configuration on the platform (``"uses": ["charm"]``, inferred from the mar
 
 Each value can be given explicitly (tests, special cases). Only ES256 is accepted; ``exp`` and ``sub`` are required.
 The JWKS is kept 5 minutes and fetched again at once for an unknown ``kid`` (key rotation), at most every 30 seconds.
+One thread fetches at a time; meanwhile, and while Charm does not answer, the keys already known keep verifying.
 """
 
 from __future__ import annotations
@@ -48,6 +49,10 @@ ALGORITHMS = ("ES256",)
 # The realms Charm serves: the platform's, and org-<org> with <org> a DNS label of 1 to 40 characters
 # (gluonify-charm RealmOidcResource path template, gluonify-plasma Organizations.PATTERN).
 _REALM = re.compile(r"gluonify|org-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?")
+
+# After the last answer with a usable key, how long the known keys serve during a read, or after an answer without a usable
+# key: Charm itself publishes a retired key as long (key-retention, 1 h).
+_KEEP_KEYS = 3600.0
 
 JwksFetcher = Callable[[str], Mapping[str, Any]]
 
@@ -97,6 +102,16 @@ def _http_fetch(url: str) -> Mapping[str, Any]:
     return data
 
 
+class _Flight:
+    """One read of the JWKS in progress: the threads that need its outcome wait for ``done``."""
+
+    __slots__ = ("done", "failure")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.failure: Exception | None = None
+
+
 class CharmVerifier:
     """Verifies bearer tokens issued by Charm. Thread-safe.
 
@@ -129,7 +144,10 @@ class CharmVerifier:
         self._leeway = leeway
         self._lock = threading.Lock()
         self._keys: dict[str, jwt.PyJWK] = {}
-        self._fetched_at: float | None = None
+        self._usable_at: float | None = None  # last answer with a usable key
+        self._attempted_at: float | None = None  # last attempt that ended, successful or not
+        self._refresh_at = 0.0  # when the known keys are due for a new read
+        self._flight: _Flight | None = None
 
     @classmethod
     def from_env(
@@ -165,7 +183,7 @@ class CharmVerifier:
 
     # ------------------------------------------------------------------ keys
 
-    def _load(self) -> None:
+    def _load(self) -> dict[str, jwt.PyJWK]:
         doc = self._fetch(self.jwks_url)
         keys: dict[str, jwt.PyJWK] = {}
         for k in doc.get("keys", []) if isinstance(doc, Mapping) else []:
@@ -176,29 +194,70 @@ class CharmVerifier:
             except jwt.PyJWTError:
                 continue
             keys[str(k.get("kid", ""))] = key
-        self._keys = keys
-        self._fetched_at = self._clock()
+        return keys
 
     def _key(self, kid: str) -> jwt.PyJWK:
-        now = self._clock()
         with self._lock:
-            if self._fetched_at is None or now - self._fetched_at >= self._ttl:
-                self._fetch_or_keep()
+            now = self._clock()
             key = self._keys.get(kid)
-            if key is None and self._fetched_at is not None and now - self._fetched_at >= self._refetch:
-                self._fetch_or_keep()
+            flight = self._flight
+            mine = flight is None and self._due(now, key is not None)
+            if mine:
+                flight = self._flight = _Flight()
+            wait = mine or key is None or self._too_old(now)
+        if flight is not None and wait:
+            if mine:
+                self._run(flight)
+            else:
+                flight.done.wait()
+            with self._lock:
                 key = self._keys.get(kid)
+                known = bool(self._keys)
+            if flight.failure is not None and not known:
+                raise InvalidTokenError(f"Charm's keys are not reachable ({type(flight.failure).__name__})") from flight.failure
         if key is None:
             raise InvalidTokenError("unknown signing key")
         return key
 
-    def _fetch_or_keep(self) -> None:
+    def _too_old(self, now: float) -> bool:
+        """Whether the last answer with a usable key is older than the known keys may serve without a newer one."""
+        return self._usable_at is not None and now - self._usable_at >= _KEEP_KEYS
+
+    def _due(self, now: float, known: bool) -> bool:
+        """Whether the JWKS must be read now: the keys are due for a new read, or the key is unknown and no attempt is recent."""
+        if self._attempted_at is None or now >= self._refresh_at:
+            return True
+        return not known and now - self._attempted_at >= self._refetch
+
+    def _run(self, flight: _Flight) -> None:
+        """Reads the JWKS without the lock, records the outcome and wakes the threads waiting for it."""
+        keys: dict[str, jwt.PyJWK] = {}
         try:
-            self._load()
-        except Exception as e:
-            if not self._keys:
-                raise InvalidTokenError(f"Charm's keys are not reachable ({type(e).__name__})") from e
-            # keep the last keys read: a short Charm outage must not refuse every request
+            try:
+                keys = self._load()
+            except Exception as e:
+                flight.failure = e
+            with self._lock:
+                self._settle(keys, failed=flight.failure is not None)
+        finally:
+            with self._lock:
+                self._flight = None
+            flight.done.set()
+
+    def _settle(self, keys: dict[str, jwt.PyJWK], *, failed: bool) -> None:
+        """Records an attempt (under the lock). Without a usable key the known ones stay: an outage must not refuse everyone."""
+        now = self._attempted_at = self._clock()
+        if keys:
+            self._keys = keys
+            self._usable_at = now
+        elif not failed and self._too_old(now):
+            self._keys = {}
+        if keys:
+            self._refresh_at = now + self._ttl
+        elif self._keys:
+            self._refresh_at = now + self._refetch
+        else:  # no key at all: after a failure the next request tries again
+            self._refresh_at = now if failed else now + self._ttl
 
     # ------------------------------------------------------------------ verification
 
