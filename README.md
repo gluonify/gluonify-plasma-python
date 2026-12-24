@@ -167,6 +167,8 @@ import os
 
 import neo4j  # pip install neo4j  (Bup then infers "?gdown")
 
+BOUNDS = {"connection_timeout": 5.0, "connection_acquisition_timeout": 5.0, "max_transaction_retry_time": 2.0}  # seconds
+
 
 def gdown_driver(dev: bool = False) -> neo4j.Driver:
     url = os.environ["GLUONIFY_GDOWN_BOLT_URL"]  # bolt+s://… or neo4j+s://…
@@ -177,9 +179,9 @@ def gdown_driver(dev: bool = False) -> neo4j.Driver:
     ca = os.environ.get("GLUONIFY_GDOWN_CA_FILE")
     if ca and scheme.endswith("+s"):  # the driver refuses a custom CA with "+s": same TLS, explicit trust
         return neo4j.GraphDatabase.driver(
-            f"{scheme[:-2]}://{rest}", auth=auth, encrypted=True, trusted_certificates=neo4j.TrustCustomCAs(ca)
+            f"{scheme[:-2]}://{rest}", auth=auth, encrypted=True, trusted_certificates=neo4j.TrustCustomCAs(ca), **BOUNDS
         )
-    return neo4j.GraphDatabase.driver(url, auth=auth)
+    return neo4j.GraphDatabase.driver(url, auth=auth, **BOUNDS)
 
 
 driver = gdown_driver()
@@ -187,6 +189,8 @@ records, _, _ = driver.execute_query("MATCH (n:Note) RETURN n.title AS title", d
 ```
 
 The driver refuses a custom CA with a `+s` scheme, hence `encrypted=True` with `TrustCustomCAs` on the same host and port: the connection is still TLS, verified against the platform CA. Refuse a plain `bolt://` URL outside local development (the `dev` argument). This is the code of [`gluonify-source-python`](https://github.com/gluonify/gluonify-source-python) (`src/gluonify_source/notes/gdown.py`).
+
+`connection_timeout` bounds the opening of the TCP connection to gDown. `connection_acquisition_timeout` bounds how long a query waits to get a connection, whether a free one of the pool or a new one (TCP, TLS, handshake and sign-in). `max_transaction_retry_time` bounds how long after a first failure the driver goes on retrying a transaction. None of the three bounds a query, whose answer the synchronous driver may wait for much longer: see `bounded.py` of the sample (`src/gluonify_source/notes/bounded.py`), which gives every call a deadline.
 
 ## 7. FastAPI
 
