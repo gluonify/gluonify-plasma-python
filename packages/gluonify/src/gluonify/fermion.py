@@ -710,7 +710,10 @@ def ws_url(base: str, app_id: str, node_id: str) -> str:
 
 
 Connector = Callable[[str], Any]
-"""Opens a WebSocket: returns an async context manager yielding an object with ``send``, ``close`` and async iteration."""
+"""Opens a WebSocket: returns an async context manager yielding an object with ``send``, ``close`` and async iteration.
+
+``send`` receives each message whole, as text: the connection cuts a long one into frames of at most 65,536 bytes, fermion's limit
+(the default connector does)."""
 
 
 _MATRIX_PARTS = 3
@@ -767,14 +770,22 @@ def _announced_matrix(argument: str | None) -> str | None:
     return release
 
 
+_MAX_MESSAGE_BYTES = 80 * 1024 * 1024
+"""Longest message accepted from fermion, in one frame or several (fermion's own limit is 50 MB)."""
+
+
 def _websockets_connect(url: str) -> Any:
     try:
         from websockets.asyncio.client import connect
+
+        from gluonify._frames import FramedConnection
     except ImportError as e:  # pragma: no cover - depends on the installed extra
         raise ImportError('FermionNode needs the extra: pip install "gluonify[fermion]"') from e
     if url.startswith("wss://"):
-        return connect(url, max_size=80 * 1024 * 1024, ping_interval=20, ssl=client_context())
-    return connect(url, max_size=80 * 1024 * 1024, ping_interval=20)
+        return connect(
+            url, max_size=_MAX_MESSAGE_BYTES, ping_interval=20, ssl=client_context(), create_connection=FramedConnection
+        )
+    return connect(url, max_size=_MAX_MESSAGE_BYTES, ping_interval=20, create_connection=FramedConnection)
 
 
 DEFAULT_RESULT_QUEUE_BYTES = 16 * 1024 * 1024
@@ -803,8 +814,9 @@ class FermionClientConfig:
     ``result_queue_size`` (``result-queue-size``, 100; ``0``: none kept) and ``result_queue_bytes`` (``result-queue-bytes``, 16
     MiB of UTF-8 frames) bound the task results kept while disconnected, the oldest dropped first. ``send_timeout``
     (``send-timeout``, 30 s) bounds every send, a heartbeat or an event waiting at most the smaller of it and 5 s: a send cut by
-    the bound fails as on a closed connection (a text frame is written whole before ``send`` waits for the write buffer to drain,
-    so no half frame is left; the frame may still go out, and fermion drops a duplicate result). ``matrix`` (``matrix``): the
+    the bound fails as on a closed connection. No half message is left: a short one is one frame, written whole before ``send``
+    waits for the write buffer to drain, and the remaining frames of a long one still go out (fermion drops a duplicate result).
+    ``matrix`` (``matrix``): the
     gluonify-matrix bundle version announced in :class:`Hello`, else :data:`ENV_MATRIX` when absent or blank."""
 
     result_queue_size: int = 100
