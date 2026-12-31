@@ -91,7 +91,15 @@ if __name__ == "__main__":
 
 ## 4. Charm: incoming tokens
 
-`CharmVerifier.from_env(audience="gluonify-shop")` builds the verifier of the platform: JWKS at `GLUONIFY_SERVICE_CHARM_URL` + `/realms/<realm>/protocol/openid-connect/certs` (`charm.certs_path(realm)`), where the realm is `GLUONIFY_OIDC_REALM` (`org-<org>` for an application of an organization, injected by Higgs; `gluonify` when absent or empty; any other name than `gluonify` or `org-<org>`, the realms Charm serves, raises `GluonifyServicesError`), issuer `GLUONIFY_OIDC_ISSUER`, audience `GLUONIFY_OIDC_AUDIENCE` (injected by Higgs with the sign-in client of the application; the `audience` argument is only the default). `verify(token)` returns a `Principal` (`subject`, `roles`, `claims`, `organization`) or raises `InvalidTokenError` (the token is refused) or its subclass `KeysUnavailableError` (the token cannot be judged now, [below](#keys-and-outages)). Only **ES256** is accepted (`none`, `HS256` refused), `exp` and `sub` are required, 30 s of leeway.
+`CharmVerifier.from_env(audience="gluonify-shop")` builds the verifier of the platform: JWKS at `GLUONIFY_SERVICE_CHARM_URL` + `/realms/<realm>/protocol/openid-connect/certs` (`charm.certs_path(realm)`), where the realm is `GLUONIFY_OIDC_REALM` (`org-<org>` for an application of an organization, injected by Higgs; `gluonify` when absent or empty; any other name than `gluonify` or `org-<org>`, the realms Charm serves, raises `GluonifyServicesError`), issuer `GLUONIFY_OIDC_ISSUER` (when absent, the one Charm announces, [below](#the-issuer)), audience `GLUONIFY_OIDC_AUDIENCE` (injected by Higgs with the sign-in client of the application; the `audience` argument is only the default). `verify(token)` returns a `Principal` (`subject`, `roles`, `claims`, `organization`) or raises `InvalidTokenError` (the token is refused) or its subclass `KeysUnavailableError` (the token cannot be judged now, [below](#keys-and-outages)). Only **ES256** is accepted (`none`, `HS256` refused), `exp` and `sub` are required, 30 s of leeway.
+
+### The issuer
+
+The `iss` of every token must equal the expected issuer, character for character. **The check is always on** (changed on 2026-12-31: without a configured issuer it was silently off). The refusal names both values, never the token.
+
+- **Configured**: `GLUONIFY_OIDC_ISSUER`, which Higgs injects with the sign-in client of the application, else the `issuer` argument. Nothing else is read.
+- **Not configured**: the issuer Charm announces in the discovery document of the realm, `GLUONIFY_SERVICE_CHARM_URL` + `/realms/<realm>/.well-known/openid-configuration`, as the Java services do. It is read before the first keys and kept: when Charm's public address changes, restart the application. A document without `issuer` or without `jwks_uri` counts as no answer: `KeysUnavailableError`, asked again after 1 s. An application that gives its own `fetch` receives this address too.
+- `CharmVerifier(jwks_url, issuer=None)` follows the same rule; with a `jwks_url` that is not `<realm>/protocol/openid-connect/certs`, it raises `GluonifyServicesError`: give the issuer.
 
 ### Keys and outages
 
@@ -105,7 +113,7 @@ The keys (JWKS) are read again after 5 minutes, or for an unknown `kid`, by one 
 | Charm answers at least one usable key | the whole set is replaced: a key it no longer holds is refused | `InvalidTokenError` |
 
 - **Attempts**: after a failed one, the next waits 30 s while keys are known, 1 s while none is known.
-- **A read** takes 5 s and 1 MiB at most (connection, TLS, headers and body together). The resolution of Charm's name is not under that limit: a slow resolver holds the one thread that reads, the others wait as in the table.
+- **A read** takes 5 s and 1 MiB at most (connection, TLS, headers and body together); the first one reads the discovery document before, within the same limits again, when no issuer is configured. The resolution of Charm's name is not under that limit: a slow resolver holds the one thread that reads, the others wait as in the table.
 - **A withdrawn key** keeps serving while a read is in progress, and up to 30 s after Charm is back from an outage: it is refused at the latest 30 s plus one read later, when requests arrive. With Charm healthy, that is 5 minutes plus one read.
 - **Clock**: the ages use a monotonic clock, so setting the machine's time does not change them. On Linux the time a machine is suspended does not count: after it wakes up, the 5 minutes, 30 s and 1 hour above resume where they were. `exp` and `nbf` always use the system's time.
 - `verify` may block for a read or a wait: call it from a worker thread, not from an event loop. `gluonify.fastapi` does.
@@ -371,7 +379,7 @@ There is nothing to configure on the platform. Variables read:
 | `GLUONIFY_SERVICE_<APP>_URL` | services | address of a service of `uses` |
 | `GLUONIFY_<APP>_TOKEN_FILE` / `GLUONIFY_<APP>_TOKEN` | services | application token (file re-read at every call) / fixed token |
 | `GLUONIFY_REPLICA`, `GLUONIFY_SELF_URL`, `GLUONIFY_NODE_ADDRESS` | services | instance information |
-| `GLUONIFY_OIDC_ISSUER`, `GLUONIFY_OIDC_AUDIENCE` | Charm | expected issuer and audience |
+| `GLUONIFY_OIDC_ISSUER`, `GLUONIFY_OIDC_AUDIENCE` | Charm | expected issuer (when absent, the one Charm announces) and audience |
 | `GLUONIFY_OIDC_REALM` | Charm | realm whose keys verify the tokens: `org-<org>` (injected by Higgs for an application of an organization), `gluonify` when absent or empty; another value stops `CharmVerifier.from_env` |
 | `GLUONIFY_CA_FILE` (alias `GLUONIFY_GDOWN_CA_FILE`) | `gluonify.tls.client_context()`: Charm JWKS, Fermion `wss://` | PEM root of the cluster's internal authority, trusted in addition to the system's; absent or unusable: the default context (logged once) |
 | `GLUONIFY_FERMION_CLIENT_MATRIX` | `FermionNode` | gluonify-matrix bundle version announced in `Hello.matrix` when `FermionClientConfig.matrix` is absent or blank; blank: nothing announced; only a release version `x.y.z` is announced (canonical form), a placeholder or another value is announced as nothing with one log line |

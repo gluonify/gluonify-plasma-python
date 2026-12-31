@@ -6,6 +6,7 @@ Zero configuration on the platform (``"uses": ["charm"]``, inferred from the mar
   when absent or empty; any other value than ``gluonify`` or ``org-<org>`` (what Charm serves) is a configuration error;
 * JWKS: ``GLUONIFY_SERVICE_CHARM_URL`` + ``/realms/<realm>/protocol/openid-connect/certs``;
 * issuer: ``GLUONIFY_OIDC_ISSUER`` (the stable public ``https://id.<zone>/realms/<realm>``, not the internal address);
+  when absent, the one Charm announces in the discovery document of the realm, read once at its address: always checked;
 * audience: ``GLUONIFY_OIDC_AUDIENCE`` (``gluonify-<app>``, injected by Higgs with the sign-in client of the application);
 * roles: the ``roles`` claim.
 
@@ -65,6 +66,9 @@ _NO_KEY_INTERVAL = 1.0
 _WAIT_SECONDS = 1.0
 _MAX_WAITING = 16
 
+_CERTS = "/protocol/openid-connect/certs"  # after the realm's address
+_DISCOVERY = "/.well-known/openid-configuration"
+
 JwksFetcher = Callable[[str], Mapping[str, Any]]
 
 
@@ -85,6 +89,14 @@ class KeysUnavailableError(InvalidTokenError):
 
 class _NoUsableKeyError(Exception):
     """Charm answered, without any key this verifier can use."""
+
+
+class _NoIssuerError(Exception):
+    """No issuer is configured, and Charm did not say which one is its own. The message holds nothing of its answer."""
+
+
+def _named(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +127,7 @@ def certs_path(realm: str = PLATFORM_REALM) -> str:
     """
     if not _REALM.fullmatch(realm):
         raise ValueError("not a realm Charm serves (gluonify or org-<organization>)")
-    return f"/realms/{realm}/protocol/openid-connect/certs"
+    return f"/realms/{realm}{_CERTS}"
 
 
 def _http_fetch(url: str) -> Mapping[str, Any]:
@@ -142,10 +154,13 @@ class CharmVerifier:
 
     :param jwks_url: the JWKS address
     :param audience: the expected audience (``aud``); ``None`` disables the check (not advised)
-    :param issuer: the expected issuer (``iss``); ``None`` disables the check
-    :param fetch: reads the JWKS document (default: HTTP GET); injectable for tests
+    :param issuer: the expected issuer (``iss``); ``None``: the one Charm announces in its discovery document, read before the
+        keys at ``<realm>/.well-known/openid-configuration`` and kept. The check cannot be turned off.
+    :param fetch: reads the JWKS document, and the discovery document without an ``issuer`` (default: HTTP GET); injectable for
+        tests
     :param clock: seconds from any origin, for the ages of the keys (default: ``time.monotonic``, which never steps back);
         the dates of a token are compared with the system's time, not with this clock
+    :raises GluonifyServicesError: without an ``issuer``, when ``jwks_url`` is not the address of a realm's keys at Charm
     """
 
     def __init__(
@@ -168,6 +183,12 @@ class CharmVerifier:
         self._ttl = ttl
         self._refetch = refetch_interval
         self._leeway = leeway
+        self._announced: str | None = None  # the issuer of Charm's discovery document, read when none is configured
+        if issuer is None:
+            try:
+                self._discovery_url()
+            except _NoIssuerError as e:
+                raise GluonifyServicesError(str(e)) from e
         self._lock = threading.Lock()
         self._keys: dict[str, jwt.PyJWK] = {}
         self._usable_at: float | None = None  # last answer with a usable key
@@ -189,7 +210,7 @@ class CharmVerifier:
         """The verifier of the platform: Charm resolved through ``services``; realm, issuer and audience from the environment.
 
         The keys are those of the realm ``GLUONIFY_OIDC_REALM`` (``gluonify`` when absent or empty). ``audience`` and
-        ``issuer`` are defaults used when the platform does not inject them.
+        ``issuer`` are defaults used when the platform does not inject them; with neither, the issuer is the one Charm announces.
 
         :raises GluonifyServicesError: when Charm cannot be resolved or ``GLUONIFY_OIDC_REALM`` is not a realm Charm serves
         """
@@ -203,14 +224,36 @@ class CharmVerifier:
         return cls(
             charm.resolve(path),
             audience=s.env("GLUONIFY_OIDC_AUDIENCE") or audience,
-            issuer=s.env("GLUONIFY_OIDC_ISSUER") or issuer,
+            issuer=s.env("GLUONIFY_OIDC_ISSUER") or issuer or None,
             fetch=fetch,
             clock=clock,
         )
 
     # ------------------------------------------------------------------ keys
 
+    def _discovery_url(self) -> str:
+        realm, found, rest = self.jwks_url.rpartition(_CERTS)
+        if not found or rest:
+            raise _NoIssuerError(
+                "no issuer is configured, and the address of the keys is not one of Charm, which would announce it:"
+                " set GLUONIFY_OIDC_ISSUER, or give the issuer"
+            )
+        return realm + _DISCOVERY
+
+    def _discover(self) -> str:
+        """The issuer Charm announces. A document that does not name the keys and the issuer counts as no answer."""
+        document = self._fetch(self._discovery_url())
+        issuer = document.get("issuer") if isinstance(document, Mapping) else None
+        if not isinstance(issuer, str) or not _named(issuer) or not _named(document.get("jwks_uri")):
+            raise _NoIssuerError("Charm's discovery document does not name its keys and its issuer")
+        return issuer
+
+    def _needs_issuer(self) -> bool:
+        return self.issuer is None and self._announced is None
+
     def _load(self) -> dict[str, jwt.PyJWK]:
+        if self._needs_issuer():
+            self._announced = self._discover()
         doc = self._fetch(self.jwks_url)
         keys: dict[str, jwt.PyJWK] = {}
         entries = doc.get("keys", []) if isinstance(doc, Mapping) else []
@@ -259,14 +302,27 @@ class CharmVerifier:
             return key
         if self._failure is None and self._keys:
             raise InvalidTokenError("unknown signing key")
+        raise self._unavailable("keys are") from self._failure
+
+    def _unavailable(self, what: str) -> KeysUnavailableError:
+        """Why a token cannot be judged after the last attempt (under the lock)."""
         if self._failure is None:  # the first read was interrupted: nothing says that the key is unknown
-            raise KeysUnavailableError("Charm's keys are not known yet", 1)
-        why = (
-            "Charm published no usable signing key"
-            if isinstance(self._failure, _NoUsableKeyError)
-            else f"Charm's keys are not reachable ({type(self._failure).__name__})"
-        )
-        raise KeysUnavailableError(why, max(1, math.ceil(self._refresh_at - self._clock()))) from self._failure
+            return KeysUnavailableError(f"Charm's {what} not known yet", 1)
+        if isinstance(self._failure, _NoIssuerError):
+            why = str(self._failure)
+        elif isinstance(self._failure, _NoUsableKeyError):
+            why = "Charm published no usable signing key"
+        else:
+            why = f"Charm's keys are not reachable ({type(self._failure).__name__})"
+        return KeysUnavailableError(why, max(1, math.ceil(self._refresh_at - self._clock())))
+
+    def _expected_issuer(self) -> str:
+        """The issuer configured, or announced."""
+        issuer = self.issuer if self.issuer is not None else self._announced
+        if issuer is None:  # the keys were read while one was configured
+            with self._lock:
+                raise self._unavailable("issuer is") from self._failure
+        return issuer
 
     def _without_waiting(self, kid: str) -> jwt.PyJWK:
         """The key as known before the read in progress ends (under the lock): its age alone never refuses a token."""
@@ -287,6 +343,8 @@ class CharmVerifier:
         """Whether the JWKS must be read now: the keys are due for a new read, or the key is unknown and no attempt is recent."""
         if self._attempted_at is None or now >= self._refresh_at:
             return True
+        if self._needs_issuer():
+            return now - self._attempted_at >= _NO_KEY_INTERVAL
         return bool(self._keys) and not known and now - self._attempted_at >= self._refetch
 
     def _run(self, flight: _Flight) -> None:
@@ -335,6 +393,7 @@ class CharmVerifier:
         if header.get("alg") not in ALGORITHMS:
             raise InvalidTokenError("algorithm not allowed (ES256 only)")
         key = self._key(str(header.get("kid", "")))
+        issuer = self._expected_issuer()
         options: dict[str, Any] = {"require": ["exp", "sub"], "verify_aud": self.audience is not None}
         try:
             claims: dict[str, Any] = jwt.decode(
@@ -342,7 +401,7 @@ class CharmVerifier:
                 key=key,
                 algorithms=list(ALGORITHMS),
                 audience=self.audience,
-                issuer=self.issuer,
+                issuer=issuer,
                 leeway=self._leeway,
                 options=cast(Any, options),
             )
@@ -351,7 +410,9 @@ class CharmVerifier:
         except jwt.InvalidAudienceError as e:
             raise InvalidTokenError("token not issued for this application (audience)") from e
         except jwt.InvalidIssuerError as e:
-            raise InvalidTokenError("token of another issuer") from e
+            # the signature is checked first: the value is one that Charm's key signed
+            named = jwt.decode(token, options={"verify_signature": False}).get("iss")
+            raise InvalidTokenError(f"token of another issuer: {named!r}, not {issuer!r}") from e
         except jwt.PyJWTError as e:
             raise InvalidTokenError(f"token refused ({type(e).__name__})") from e
         roles = claims.get("roles", [])

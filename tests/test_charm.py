@@ -62,9 +62,8 @@ def test_refused_claims(charm: FakeCharm, kwargs: dict[str, Any], message: str) 
         check.verify(signed)
 
 
-def test_audience_and_issuer_checks_can_be_off(charm: FakeCharm) -> None:
-    v = verifier(charm, audience=None, issuer=None)
-    assert v.verify(charm.token(aud="anything", iss="any")).subject == "ada"
+def test_the_audience_check_can_be_off(charm: FakeCharm) -> None:
+    assert verifier(charm, audience=None).verify(charm.token(aud="anything")).subject == "ada"
 
 
 def test_sub_is_required(charm: FakeCharm) -> None:
@@ -589,7 +588,7 @@ def test_unusable_jwks_entries_are_skipped(charm: FakeCharm) -> None:
     }
     v = CharmVerifier("u", audience="gluonify-source", issuer=ISS, fetch=lambda _: doc)
     assert v.verify(charm.token()).subject == "ada"
-    v2 = CharmVerifier("u", audience=None, fetch=lambda _: ["not", "a", "mapping"])  # type: ignore[arg-type,return-value]
+    v2 = CharmVerifier("u", audience=None, issuer=ISS, fetch=lambda _: ["not", "a", "mapping"])  # type: ignore[arg-type,return-value]
     signed = charm.token()
     with pytest.raises(InvalidTokenError, match="no usable signing key"):
         v2.verify(signed)
@@ -760,3 +759,107 @@ def test_from_env_without_charm() -> None:
 def test_http_fetch_refuses_other_schemes() -> None:
     with pytest.raises(GluonifyServicesError, match="http"):
         charm_module._http_fetch("file:///etc/passwd")
+
+
+# ----- no issuer configured: the one Charm announces -----
+
+DISCOVERY = "http://charm.internal:8080/realms/gluonify/.well-known/openid-configuration"
+
+
+@pytest.mark.parametrize("off", [None, ""])
+def test_without_an_issuer_the_one_charm_announces_is_checked(charm: FakeCharm, off: str | None) -> None:
+    v = CharmVerifier.from_env(platform_env(), issuer=off, fetch=charm.jwks)
+    assert v.verify(charm.token(aud="gluonify-shop")).subject == "ada"
+    signed = charm.token(aud="gluonify-shop", iss="https://evil/realms/gluonify")
+    with pytest.raises(InvalidTokenError, match="another issuer") as refused:
+        v.verify(signed)
+    assert "'https://evil/realms/gluonify'" in str(refused.value)
+    assert f"'{ISS}'" in str(refused.value), "both values are named"
+    assert signed not in str(refused.value)
+    assert charm.discoveries == [DISCOVERY], "read once"
+
+
+def test_without_an_issuer_a_token_that_names_none_is_refused(charm: FakeCharm) -> None:
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks)
+    claims = {"sub": "ada", "aud": "gluonify-shop", "exp": int(time.time()) + 300}
+    signed = jwt.encode(claims, charm.keys["k1"], algorithm="ES256", headers={"kid": "k1"})
+    with pytest.raises(InvalidTokenError, match="MissingRequiredClaimError"):
+        v.verify(signed)
+
+
+def test_the_discovery_document_read_is_the_one_of_the_realm(charm: FakeCharm) -> None:
+    charm.discovery = {"issuer": ORG_ISS, "jwks_uri": "x"}
+    v = CharmVerifier.from_env(platform_env(GLUONIFY_OIDC_REALM="org-acme"), fetch=charm.jwks)
+    assert v.verify(charm.token(aud="gluonify-shop", iss=ORG_ISS)).subject == "ada"
+    assert charm.discoveries == ["http://charm.internal:8080/realms/org-acme/.well-known/openid-configuration"]
+    signed = charm.token(aud="gluonify-shop", iss=ISS)
+    with pytest.raises(InvalidTokenError, match="another issuer"):
+        v.verify(signed)
+
+
+def test_a_configured_issuer_needs_no_discovery(charm: FakeCharm) -> None:
+    charm.discovery = OSError("not read")
+    v = CharmVerifier.from_env(platform_env(GLUONIFY_OIDC_ISSUER=ISS), fetch=charm.jwks)
+    assert v.verify(charm.token(aud="gluonify-shop")).subject == "ada"
+    assert charm.discoveries == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"issuer": ISS},
+        {"jwks_uri": "x"},
+        {"issuer": " ", "jwks_uri": "x"},
+        {"issuer": ISS, "jwks_uri": ""},
+        {"issuer": [ISS], "jwks_uri": "x"},
+        {"issuer": ISS, "jwks_uri": None},
+        [],
+        None,
+        OSError("down"),
+    ],
+)
+def test_a_discovery_that_does_not_name_the_keys_and_the_issuer_is_asked_again(charm: FakeCharm, clock: Any, answer: Any) -> None:
+    good, charm.discovery = charm.discovery, answer
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks, clock=clock)
+    signed = charm.token(aud="gluonify-shop")
+    for _ in range(2):  # the second one does not ask: less than a second later
+        with pytest.raises(charm_module.KeysUnavailableError) as unavailable:
+            v.verify(signed)
+        assert unavailable.value.retry_after == 1
+        assert ("OSError" if isinstance(answer, OSError) else "does not name its keys and its issuer") in str(unavailable.value)
+    assert len(charm.discoveries) == 1
+    charm.discovery = good
+    clock.now += 1
+    assert v.verify(signed).subject == "ada"
+
+
+def test_an_issuer_taken_away_after_the_keys_were_read_is_asked_for(charm: FakeCharm, clock: Any) -> None:
+    v = CharmVerifier.from_env(platform_env(GLUONIFY_OIDC_ISSUER=ISS), fetch=charm.jwks, clock=clock)
+    signed, other = charm.token(aud="gluonify-shop"), charm.token(aud="gluonify-shop", iss="https://evil")
+    v.verify(signed)
+    v.issuer = None
+    with pytest.raises(charm_module.KeysUnavailableError, match="issuer is not known yet"):
+        v.verify(other)
+    clock.now += 1
+    with pytest.raises(InvalidTokenError, match="another issuer"):
+        v.verify(other)
+    assert v.verify(signed).subject == "ada"
+
+
+def test_the_announced_issuer_stays_known_while_charm_is_away(charm: FakeCharm, clock: Any) -> None:
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks, clock=clock)
+    signed = charm.token(aud="gluonify-shop")
+    v.verify(signed)
+    charm.down, charm.discovery = True, OSError("down")
+    clock.now += 1000
+    assert v.verify(signed).subject == "ada"
+
+
+def test_keys_at_an_address_that_is_not_charms_need_an_issuer(charm: FakeCharm) -> None:
+    with pytest.raises(GluonifyServicesError, match="GLUONIFY_OIDC_ISSUER"):
+        CharmVerifier("http://charm/certs", audience="a", fetch=charm.jwks)
+    v = CharmVerifier("http://charm/certs", audience="gluonify-source", issuer=ISS, fetch=charm.jwks)
+    v.issuer = None  # neither does this turn the check off
+    signed = charm.token()
+    with pytest.raises(charm_module.KeysUnavailableError, match="GLUONIFY_OIDC_ISSUER"):
+        v.verify(signed)

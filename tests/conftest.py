@@ -13,11 +13,13 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 
 class FakeCharm:
-    """Signs tokens like Charm (ES256, kid) and serves its JWKS; counts the JWKS reads."""
+    """Signs tokens like Charm (ES256, kid) and serves its JWKS and its discovery document; counts the reads of each."""
 
     def __init__(self, kid: str = "k1") -> None:
         self.keys: dict[str, ec.EllipticCurvePrivateKey] = {}
         self.fetches = 0
+        self.discoveries: list[str] = []
+        self.discovery: Any = {"issuer": "https://id.gluonify.lan/realms/gluonify", "jwks_uri": "https://id.gluonify.lan/certs"}
         self.down = False
         self.add_key(kid)
         self.kid = kid
@@ -26,6 +28,12 @@ class FakeCharm:
         self.keys[kid] = ec.generate_private_key(ec.SECP256R1())
 
     def jwks(self, url: str) -> dict[str, Any]:
+        if url.endswith("/.well-known/openid-configuration"):
+            self.discoveries.append(url)
+            if isinstance(self.discovery, Exception):
+                raise self.discovery
+            document: dict[str, Any] = self.discovery
+            return document
         self.fetches += 1
         self.last_url = url
         if self.down:
