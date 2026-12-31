@@ -557,6 +557,87 @@ def test_a_failure_sent_before_fermion_spoke_is_named_when_the_connection_just_e
     assert "private" not in caplog.text
 
 
+@pytest.mark.parametrize("ending", ["cut", "close"])
+def test_a_short_failure_sent_just_before_a_plain_end_is_named_once_fermion_spoke(
+    ending: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario() -> None:
+        first, second = Peer(), Peer()
+        async with serving(first, second) as node:
+            await node._deliver(failure("long", text=LONG))
+            await asyncio.sleep(1.5 * UNHEARD)  # the silent connection outlived it
+            await heard(node, first)
+            await node._deliver(failure("old"))
+            await asyncio.sleep(1.5 * PROBATION)
+            for sent in (failure("failed", text="private"), result("bare", task_id=False), result("ok")):
+                await node._deliver(sent)
+            first.end(ending)
+            await settled(node, second)
+            assert second.names == []
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [len(lines(caplog, n)) for n in ("long", "old", "failed", "bare", "ok")] == [0, 0, 1, 1, 0]
+    assert "private" not in caplog.text
+
+
+def test_a_long_failure_a_silent_connection_outlived_is_not_named_when_fermion_spoke_just_before_a_cut(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        first, second = Peer(), Peer()
+        async with serving(first, second) as node:
+            await node._deliver(failure("long", text=LONG))
+            await asyncio.sleep(1.5 * UNHEARD)
+            await node._deliver(result("next"))  # the node looks at what is confirmed
+            await heard(node, first)
+            first.end("cut")
+            await settled(node, second)
+            assert second.names == []
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert lines(caplog, "long") == []
+
+
+def test_a_refused_sign_in_is_one_even_once_fermion_spoke(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        first, second = Peer(), Peer()
+        async with serving(first, second) as node:
+            await heard(node, first)
+            for sent in (result("bare", task_id=False), failure("busy", fermion.BUSY), failure("failed")):
+                await node._deliver(sent)
+            first.end("SIGN_IN_REFUSED")
+            await settled(node, second)
+            assert second.names == ["bare", "busy", "failed"], "nothing was applied"
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [lines(caplog, n) for n in ("bare", "busy", "failed")] == [[], [], []]
+
+
+def test_a_result_without_a_task_id_that_was_not_written_whole_is_sent_after_an_unknown_code(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        ended: list[Any] = []
+        async with server.listening() as url, running(url, Answers(), config=FermionClientConfig(send_timeout=0.2)) as node:
+            node.on_error(lambda *error: ended.append(error))
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            await node._deliver(result("bare", noise(8_000_000), task_id=False))  # more than the network takes
+            await peer.send(json.dumps({"t": "error", "message": "bye", "code": "UNHEARD_OF"}))
+            await until(lambda: bool(ended), "the last word")
+            peer.transport.abort()
+            await until(lambda: bool(server.of(Result)), "the result on the next connection")
+            assert (node.sessions, server.of(Result)[0].correlation_id) == (2, "c-bare")
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [line for line in lines(caplog, "bare") if "result-unknown" in line] == []
+
+
 def test_a_waiting_result_over_the_bound_once_the_connection_ended_is_dropped() -> None:
     async def scenario() -> None:
         first = Peer()
@@ -823,12 +904,14 @@ def test_the_results_beyond_the_bound_just_before_the_end_are_counted_in_one_lin
                 await node._deliver(failure(f"m{n}"))
             second.end("cut")  # the count starts again with each connection
             await settled(node, third)
+            assert len(counted()) == 2
+            assert "at least 3 results" in counted()[1], "the two sent again, and the first of the three"
             await heard(node, third)
             await node._deliver(failure("last"))
             third.end("CONNECTION_ENDED")
             await settled(node, fourth)
             assert fourth.names == ["last"]
-            assert len(counted()) == 1
+            assert len(counted()) == 2
 
     with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
         play(scenario)
@@ -919,6 +1002,9 @@ def test_a_stop_counts_the_results_sent_to_a_fermion_that_said_nothing(caplog: p
         ("UNHEARD_OF", True, False),
         (None, True, False),
         ("CONNECTION_ENDED", False, False),
+        ("cut", False, False),
+        ("cut", True, False),
+        ("close", True, False),
         (None, False, True),
         ("SIGN_IN_REFUSED", False, True),
     ],

@@ -1412,9 +1412,18 @@ class _ResultOutbox:
             if self._closing():
                 return
             self._settle()
+            if self._beyond:
+                log.warning(
+                    "fermion-node=result-unknown at least %d results sent just before the connection ended, beyond the %d"
+                    " (or %d bytes) kept: if fermion sends their tasks again, they run again",
+                    len(self._beyond),
+                    _REMEMBERED_COUNT,
+                    _REMEMBERED_BYTES,
+                )
             silent = not self._accepted
             if ending is None:
                 self._name_unguarded()
+                self._name_without_task_id(long=False)
                 self._judge(closed)
             elif ending is _Ending.SIGNED_IN or (ending is not _Ending.NEVER_SIGNED_IN and not silent):
                 self._signed_in_ended()
@@ -1432,14 +1441,6 @@ class _ResultOutbox:
         What it read after it signed the connection out is dropped: the early results may have been applied or not. Those with a
         ``taskId`` wait again, by which it drops a second one; the others could count for a later entry of the step."""
         self._name_unguarded()
-        if self._beyond:
-            log.warning(
-                "fermion-node=result-unknown at least %d results sent just before fermion ended the connection, beyond the %d"
-                " (or %d bytes) kept: if fermion sends their tasks again, they run again",
-                len(self._beyond),
-                _REMEMBERED_COUNT,
-                _REMEMBERED_BYTES,
-            )
         for entry in self._early:
             if entry.long:
                 self._early.remove(entry)
@@ -1456,7 +1457,7 @@ class _ResultOutbox:
             for entry in queue:
                 if entry.task_id is None and entry.arrived and (long or not entry.long):
                     queue.remove(entry)
-                    entry.warn_unknown("fermion ended the connection, and a result without a taskId is not sent twice")
+                    entry.warn_unknown("the connection ended after it, and a result without a taskId is not sent twice")
 
     def _name_unguarded(self) -> None:
         """A ``busy`` or an ``interrupted`` is not sent again to a fermion that may have taken it, about which it says nothing: if
@@ -1477,8 +1478,10 @@ class _ResultOutbox:
         none is accused, and each is then sent alone. A close soon after another long message counts as a cut: it may be that
         one's."""
         for entry in self._early.take_all():  # no refusal came
-            if not self._accepted and not entry.answers:
-                entry.warn_unknown("the connection ended before fermion said anything")
+            if not entry.answers and not (self._accepted and entry.long):  # a long one outlived it, signed in
+                entry.warn_unknown(
+                    f"the connection ended {'just after it' if self._accepted else 'before fermion said anything'}"
+                )
             self._remember(entry)
         now = _now()
         refused = closed and (self._other_long_at is None or self._other_long_at + _PROBATION <= now)
