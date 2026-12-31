@@ -885,13 +885,14 @@ def test_discovery_is_read_once_whatever_the_time_that_passes(charm: FakeCharm, 
 @pytest.mark.parametrize("change", [lambda iss: iss + "/", str.upper, lambda iss: iss.replace("http", "HTTP", 1)])
 def test_the_announced_issuer_is_compared_character_for_character(charm: FakeCharm, change: Any) -> None:
     v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks)
+    plain, changed = charm.token(aud="gluonify-shop"), charm.token(aud="gluonify-shop", iss=change(ISS))
     with pytest.raises(InvalidTokenError, match="another issuer"):
-        v.verify(charm.token(aud="gluonify-shop", iss=change(ISS)))
+        v.verify(changed)
     charm.discovery = {"issuer": change(ISS), "jwks_uri": "x"}
     v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks)
     with pytest.raises(InvalidTokenError, match="another issuer"):
-        v.verify(charm.token(aud="gluonify-shop"))
-    assert v.verify(charm.token(aud="gluonify-shop", iss=change(ISS))).subject == "ada"
+        v.verify(plain)
+    assert v.verify(changed).subject == "ada"
 
 
 def test_an_issuer_configured_afterwards_replaces_the_announced_one(charm: FakeCharm) -> None:

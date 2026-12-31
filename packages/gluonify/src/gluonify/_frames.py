@@ -113,8 +113,8 @@ class FramedConnection(ClientConnection):
     async def finish(self) -> None:
         """Waits until no long message is being sent. A close before that would cut the message (the library fails the connection
         inside a fragmented message, code 1011)."""
-        async with self._turn:
-            pass
+        await self._turn.acquire()
+        self._turn.release()
 
     def _sent(self, sending: asyncio.Task[None]) -> None:
         self._sending = None

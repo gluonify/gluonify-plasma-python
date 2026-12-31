@@ -1893,22 +1893,25 @@ class FermionNode:
         start = _WrittenStart(correlation_id, text)
         async with self._lock:
             ws = self._ws
-            if ws is not None and not self._starts.waiting:
-                try:
-                    await self._send_start(ws, start)
-                    return
-                except Exception as e:
-                    if start.handed or not self._stop.is_set():
-                        fate = "may have left, not queued" if start.handed else "queued"
-                        log.warning("fermion-node=send correlationId=%s error=%r, %s", _logged_id(correlation_id), e, fate)
-                    if start.handed:
-                        return
+            if ws is not None and not self._starts.waiting and await self._submit_now(ws, start):
+                return
             if self._stop.is_set():
                 log.warning("fermion-node=shutdown correlationId=%s start not submitted", _logged_id(correlation_id))
                 return
             if self._starts.full:
                 raise FermionQueueFullError(f"fermion is unreachable and {len(self._starts.waiting)} start frames already wait")
             self._starts.queue(start)
+
+    async def _submit_now(self, ws: Any, start: _WrittenStart) -> bool:
+        """Sends a start on the connection held now; false when it is certain that it did not leave whole."""
+        try:
+            await self._send_start(ws, start)
+        except Exception as e:
+            if start.handed or not self._stop.is_set():
+                fate = "may have left, not queued" if start.handed else "queued"
+                log.warning("fermion-node=send correlationId=%s error=%r, %s", _logged_id(start.correlation_id), e, fate)
+            return start.handed
+        return True
 
     async def _replay_starts(self, ws: Any) -> None:
         """Sends the queued starts, oldest first, each one once; a failure leaves the rest queued. Under the node's lock."""
