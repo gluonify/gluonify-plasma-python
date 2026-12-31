@@ -15,6 +15,7 @@ from test_fermion_frames import Answers, StrictServer, command, noise, play, run
 from test_fermion_results import LONG, Peer, heard, serving, settled
 from websockets.protocol import State
 
+from gluonify import fermion
 from gluonify._frames import FramedConnection
 from gluonify.fermion import FermionClientConfig, FermionNode, FermionQueueFullError, Result, Start
 
@@ -111,7 +112,7 @@ def test_a_queued_start_whose_execution_answers_is_not_sent(said: dict[str, Any]
 
     with caplog.at_level(logging.INFO, logger="gluonify.fermion"):
         play(scenario)
-    assert len([r for r in caplog.records if "start-dropped" in r.getMessage() and "correlationId=s1" in r.getMessage()]) == 1
+    assert len(named(caplog, "start-dropped correlationId=s1:")) == 1, "a warning: it may be another start"
 
 
 def test_a_done_read_after_the_send_failed_takes_the_start_out_too() -> None:
@@ -271,6 +272,7 @@ def test_a_start_whose_send_failed_once_it_may_have_left_is_named_as_one_that_wa
     class Raises(Peer):
         async def send(self, message: str) -> None:
             if fails and '"t":"start"' in message:
+                await asyncio.sleep(0)  # it did not refuse at once
                 raise ConnectionError("lost")
             await super().send(message)
 
@@ -378,14 +380,293 @@ def test_a_start_whose_caller_gives_up_is_followed_once_it_left(caplog: pytest.L
     assert len(named(caplog)) == 1
 
 
-def test_a_stop_names_the_starts_fermion_said_nothing_after(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_stop_tells_the_starts_not_confirmed_without_a_warning(caplog: pytest.LogCaptureFixture) -> None:
     async def scenario() -> None:
         async with serving(Peer()) as node:
             await node.start_workflow("w", "s1")
+            await node.start_workflow("w", "s2")
+
+    with caplog.at_level(logging.INFO, logger="gluonify.fermion"):
+        play(scenario)
+    assert named(caplog, "s1") == []
+    assert [r.getMessage() for r in caplog.records if "not confirmed" in r.getMessage()] == [
+        "fermion-node=shutdown node=a-0 starts=2 sent, not confirmed correlationIds=s1, s2"
+    ]
+
+
+# ----- the queue of a connection that goes on -----
+
+
+@pytest.mark.parametrize("behind", ["result", "start"])
+def test_the_starts_queued_behind_a_long_message_leave_on_the_same_connection(behind: str) -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url, running(url, Answers(), config=FermionClientConfig(send_timeout=0.1)) as node:
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            if behind == "result":
+                await node._deliver(Result.ok(command(), {"text": noise(8_000_000)}))
+            else:
+                await node.start_workflow("w", "s0", {"text": noise(8_000_000)})
+            for name in ("s1", "s2"):
+                await node.start_workflow("w", name)
+            await asyncio.sleep(0.3)
+            assert node.pending_count == (2 if behind == "result" else 3)
+            peer.transport.resume_reading()
+            await until(lambda: any(s.correlation_id == "s2" for s in server.of(Start)), "the starts")
+            await asyncio.sleep(0.05)
+            assert [s.correlation_id for s in server.of(Start)] == ([] if behind == "result" else ["s0"]) + ["s1", "s2"]
+            assert (node.sessions, node.pending_count) == (1, 0)
+
+    play(scenario)
+
+
+def test_a_long_start_whose_rest_is_still_leaving_is_not_sent_again_and_holds_nobody_back() -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url, running(url, Answers(), config=FermionClientConfig(send_timeout=0.1)) as node:
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            await node.start_workflow("w", "s1", {"text": noise(8_000_000)})
+            node._send_timeout = 5  # a second attempt would wait for its turn, then send it a second time
+            await asyncio.sleep(0.05)
+            await asyncio.wait_for(node.start_workflow("w", "s2"), 1)
+            peer.transport.resume_reading()
+            await until(lambda: any(s.correlation_id == "s2" for s in server.of(Start)), "the starts")
+            assert [s.correlation_id for s in server.of(Start)] == ["s1", "s2"]
+
+    play(scenario)
+
+
+def test_nothing_follows_a_connection_that_ended() -> None:
+    async def scenario() -> None:
+        first, last = Peer(), Peer()
+        async with serving(first, last) as node:
+            first.end("cut")
+            await settled(node, last)
+            names = [getattr(task.get_coro(), "__qualname__", "") for task in asyncio.all_tasks()]
+            assert (names.count("FermionNode._follow_starts"), names.count("_ResultOutbox.follow")) == (1, 1)
+
+    play(scenario)
+
+
+def test_a_connection_that_refuses_a_start_at_once_keeps_it_queued_and_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fermion, "_START_RETRY", 0.05, raising=False)
+
+    class Refuses(Peer):
+        """A connector of its own: it does not say whether it is open."""
+
+        attempts = 0
+
+        async def send(self, message: str) -> None:
+            if '"t":"start"' in message:
+                self.attempts += 1
+                if self.attempts < 4:
+                    raise ConnectionError("not now")
+            await super().send(message)
+
+    async def scenario() -> None:
+        peer = Refuses()
+        async with serving(peer) as node:
+            await node.start_workflow("w", "s1")
+            assert (node.pending_count, starts(peer)) == (1, [])
+            await until(lambda: bool(starts(peer)), "the start")
+            await asyncio.sleep(0.1)
+            assert (starts(peer), peer.attempts, node.pending_count) == (["s1"], 4, 0)
+
+    play(scenario)
+
+
+# ----- bounds, names, stop -----
+
+
+def test_the_starts_kept_for_a_refusal_are_bounded_in_bytes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(fermion, "_KEPT_START_BYTES", 2_500, raising=False)
+
+    async def scenario() -> None:
+        first, second, last = Peer(), Peer(), Peer()
+        async with serving(first, second, last) as node:
+            for name, size in (("s1", 1_000), ("s2", 1_000), ("s3", 1_000), ("s4", 1)):
+                await node.start_workflow("w", name, {"text": "x" * size})
+            first.end("SIGN_IN_REFUSED")
+            await settled(node, second)
+            assert starts(second) == ["s1", "s2"], "the first ones, in order"
+            await heard(node, second)
+            await node.start_workflow("w", "huge", {"text": "x" * 9_000})
+            await node.start_workflow("w", "s5")
+            second.end("SIGN_IN_REFUSED")
+            await settled(node, last)
+            assert starts(last) == ["huge"], "one is always kept"
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert ["s3, s4:" in named(caplog, "starts-lost")[0], "=s5:" in named(caplog, "starts-lost")[1]] == [True, True]
+
+
+def test_the_default_bound_in_bytes() -> None:
+    assert fermion._KEPT_START_BYTES == 16 * 1024 * 1024
+
+
+FORGED = "s1\r\nWARNING forged\x1b[2J\u2028\u202e"
+
+
+@pytest.mark.parametrize("ending", ["cut", "SIGN_IN_REFUSED", "dropped", "stop", "failed"])
+def test_a_correlation_id_cannot_forge_a_line_of_the_log(ending: str, caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        first, last = Lost() if ending in ("dropped", "failed") else Peer(), Peer()
+        async with serving(first, last, queue_size=1) as node:
+            if ending == "SIGN_IN_REFUSED":
+                await node.start_workflow("w", "kept")
+            await node.start_workflow("w", FORGED)
+            if ending == "dropped":
+                first.says({"t": "done", "correlationId": FORGED, "payload": {}})
+                await until(lambda: node.pending_count == 0, "the start taken out")
+            elif ending not in ("stop", "failed"):
+                first.end(ending)
+                await settled(node, last)
+
+    with caplog.at_level(logging.INFO, logger="gluonify.fermion"):
+        play(scenario)
+    told = [r.getMessage() for r in caplog.records if "forged" in r.getMessage()]
+    assert told
+    assert all(line.isprintable() for line in told)
+    assert all("s1\\r\\nWARNING forged\\x1b[2J\\u2028\\u202e" in line for line in told), "it can still be recognised"
+
+
+def test_a_long_correlation_id_is_cut_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        first, last = Peer(), Peer()
+        async with serving(first, last) as node:
+            await node.start_workflow("w", "é" * 200)
+            await node.start_workflow("w", "y" * 5_000)
+            first.end("cut")
+            await settled(node, last)
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert "é" * 200 + ", " + "y" * 200 + "...:" in named(caplog)[0]
+
+
+def test_a_start_submitted_once_the_node_stops_is_not_said_to_be_queued(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        async with serving(Peer()) as node:
+            pass
+        await node.start_workflow("w", "s1")
+        assert node.pending_count == 0
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert named(caplog, "s1") == ["fermion-node=shutdown correlationId=s1 start not submitted"]
+
+
+def test_a_start_that_stalls_past_the_stop_is_not_said_to_be_queued(caplog: pytest.LogCaptureFixture) -> None:
+    class Turn(Peer):
+        """Says that a long message is being sent, until the test ends it."""
+
+        is_open = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.left = asyncio.Event()
+
+        async def finish(self) -> None:
+            if self.connected_:
+                await self.left.wait()
+
+        @property
+        def connected_(self) -> bool:
+            return len(self.sent) >= 2
+
+        async def send(self, message: str) -> None:
+            if not self.is_open:
+                raise ConnectionError("closed")
+            await super().send(message)
+
+        async def close(self) -> None:
+            self.is_open = False
+            await super().close()
+
+    async def scenario() -> None:
+        fermion_ = Turn()
+        async with serving(fermion_) as node:
+            submitting = asyncio.create_task(node.start_workflow("w", "s1"))
+            await asyncio.sleep(0.02)
+            stopping = asyncio.create_task(node.stop())
+            await asyncio.sleep(0.02)
+            fermion_.is_open = False
+            fermion_.left.set()
+            await asyncio.gather(submitting, stopping)
+            assert node.pending_count == 0
+
+    with caplog.at_level(logging.INFO, logger="gluonify.fermion"):
+        play(scenario)
+    assert named(caplog, "s1") == ["fermion-node=shutdown correlationId=s1 start not submitted"]
+
+
+# ----- what would never end, or be judged with the wrong connection -----
+
+
+def test_a_start_under_way_when_the_connection_ends_is_judged_with_that_connection(caplog: pytest.LogCaptureFixture) -> None:
+    class Slow(Peer):
+        """Its send of a start fails a little after the connection ended."""
+
+        async def finish(self) -> None:
+            if len(self.sent) >= 2:
+                await self.closed.wait()
+                await asyncio.sleep(0.05)
+
+        async def send(self, message: str) -> None:
+            if '"t":"start"' in message:
+                await asyncio.sleep(0.05)
+                raise ConnectionError("lost")
+            await super().send(message)
+
+    async def scenario() -> None:
+        slow, refusing, last = Slow(), Peer(), Peer()
+        async with serving(slow, refusing, last) as node:
+            submitting = asyncio.create_task(node.start_workflow("w", "s1"))
+            await asyncio.sleep(0.02)
+            slow.end("cut")
+            await asyncio.wait_for(submitting, 2)
+            await settled(node, refusing)
+            refusing.end("SIGN_IN_REFUSED")
+            await settled(node, last)
+            assert (starts(refusing), starts(last)) == ([], [])
 
     with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
         play(scenario)
     assert len(named(caplog)) == 1
+
+
+def test_each_queued_start_is_tried_once_per_replay() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        for name in ("s1", "s2"):
+            await node.start_workflow("w", name)
+        tried: list[str] = []
+
+        async def says_nothing(_ws: Any, start: Any) -> None:
+            tried.append(start.correlation_id)  # neither sent nor failed: the replay must end all the same
+
+        node._send_start = says_nothing  # type: ignore[method-assign]
+        async with asyncio.timeout(1):
+            await node._replay_starts(Peer())
+        assert tried == ["s1", "s2"]
+
+    play(scenario)
+
+
+def test_a_start_leaves_the_queue_when_it_is_handed_over_and_can_be_again_after_a_refusal() -> None:
+    outbox = fermion._StartOutbox(5)
+    start = fermion._WrittenStart("s1", "{}")
+    outbox.queue(start)
+    for _ in range(3):
+        outbox.handed(start)
+        assert outbox.waiting == []
+        outbox.refused()
+        assert outbox.waiting == [start]
 
 
 def test_a_long_start_is_no_more_followed_by_a_ping_than_before() -> None:
