@@ -339,6 +339,23 @@ def test_a_short_result_is_never_given_up() -> None:
     play(scenario)
 
 
+def test_a_connection_fermion_ends_without_a_known_code_is_a_cut_even_when_it_closes_it_too() -> None:
+    class Ends(Peer):
+        def end(self, how: str) -> None:
+            self.speaks()
+            super().end(how)
+            self.closed_by_peer = True
+
+    async def scenario() -> None:
+        ending, last = [Ends("UNHEARD_OF") for _ in range(5)], Peer()
+        async with serving(*ending, last) as node:
+            await node._deliver(result("t-1", LONG))
+            await until(lambda: bool(last.names), "the last connection")
+            assert last.results[0].success, "five cuts, not three refusals"
+
+    play(scenario)
+
+
 def test_losses_far_apart_do_not_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fermion, "_LOSSES_APART", 0.05, raising=False)
 
