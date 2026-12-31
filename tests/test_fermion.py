@@ -1169,7 +1169,9 @@ def test_a_result_queue_of_zero_keeps_nothing() -> None:
     play(scenario)
 
 
-def test_the_successes_sent_are_remembered_bounded_and_a_cancel_forgets_them() -> None:
+def test_the_successes_sent_are_remembered_bounded_and_a_cancel_forgets_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fermion, "_PROBATION", 0.0)  # delivered at once
+
     async def scenario() -> None:
         node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
         link = Link()
@@ -1178,13 +1180,10 @@ def test_the_successes_sent_are_remembered_bounded_and_a_cancel_forgets_them() -
         outbox.accept()  # fermion spoke: what is sent now is delivered
         for n in range(fermion._REMEMBERED_COUNT + 1):
             await node._deliver(Result.ok(entry("c", str(n), f"t-{n}")))
+        assert outbox.unconfirmed == 0
         assert outbox.success_of("t-0") is None, "the oldest success is forgotten past the count"
         assert outbox.success_of("t-1") == to_json(link.sent[1])
         await node._deliver(Result.ok(entry("c", "big", "t-big"), {"x": "y" * fermion._REMEMBERED_BYTES}))
-        big = next(iter(outbox._unconfirmed)).receipt
-        assert big is not None
-        assert big.answered_at is not None
-        big.answered_at -= fermion._PROBATION
         assert outbox.unconfirmed == 0
         assert outbox.success_of("t-big") is None, "sent, but larger than the memory: not remembered"
         assert link.sent[-1].task_id == "t-big"

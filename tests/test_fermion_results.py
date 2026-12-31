@@ -557,3 +557,140 @@ def test_a_busy_or_an_interrupted_is_named_and_not_sent_again_after_a_signed_in_
         play(scenario)
     assert len(lines(caplog, "guarded")) == (0 if again else 1)
     assert LONG not in caplog.text
+
+
+# ----- what was sent just before the end, or long before a late refusal -----
+
+
+def test_short_results_sent_just_before_the_end_of_a_signed_in_connection_are_sent_again_or_named(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        first, second = Peer(), Peer()
+        async with serving(first, second) as node:
+            await heard(node, first)
+            await node._deliver(failure("old"))
+            await asyncio.sleep(1.5 * PROBATION)
+            for sent in (failure("one"), result("two", task_id=False), result("three"), failure("four", task_id=False)):
+                await node._deliver(sent)
+            await node._deliver(failure("busy", fermion.BUSY))
+            first.end("CONNECTION_ENDED")
+            await settled(node, second)
+            assert second.names == ["one", "three"]
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [len(lines(caplog, n)) for n in ("old", "one", "two", "three", "four", "busy")] == [0, 0, 1, 0, 1, 1]
+
+
+def test_the_results_beyond_the_bound_just_before_the_end_are_counted_in_one_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(fermion, "_REMEMBERED_COUNT", 2)
+
+    def counted() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "beyond" in r.getMessage()]
+
+    async def scenario() -> None:
+        first, second, third, fourth = Peer(), Peer(), Peer(), Peer()
+        async with serving(first, second, third, fourth) as node:
+            await heard(node, first)
+            for n in range(4):
+                await node._deliver(failure(f"old{n}"))
+            await asyncio.sleep(1.5 * PROBATION)
+            for n in range(5):
+                await node._deliver(failure(f"n{n}"))
+            first.end("CONNECTION_ENDED")
+            await settled(node, second)
+            assert second.names == ["n3", "n4"]
+            assert len(counted()) == 1
+            assert "at least 3 results" in counted()[0]
+            await heard(node, second)
+            for n in range(3):
+                await node._deliver(failure(f"m{n}"))
+            second.end("cut")  # the count starts again with each connection
+            await settled(node, third)
+            await heard(node, third)
+            await node._deliver(failure("last"))
+            third.end("CONNECTION_ENDED")
+            await settled(node, fourth)
+            assert fourth.names == ["last"]
+            assert len(counted()) == 1
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+
+
+@pytest.mark.parametrize(("ending", "again"), [("SIGN_IN_REFUSED", True), ("UNHEARD_OF", True), ("CONNECTION_ENDED", False)])
+def test_a_long_result_a_silent_connection_outlived_is_sent_again_after_a_late_refusal_only(
+    ending: str, again: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario() -> None:
+        first, second = Peer(), Peer()
+        async with serving(first, second) as node:
+            await node._deliver(failure("failed", text=LONG))
+            await node._deliver(failure("busy", fermion.BUSY, LONG))
+            await asyncio.sleep(1.5 * UNHEARD)
+            first.end(ending)
+            await settled(node, second)
+            assert second.names == (["failed"] if again else [])
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert (len(lines(caplog, "failed")), len(lines(caplog, "busy"))) == (0, 1), "a busy is named, never kept to be sent twice"
+
+
+@pytest.mark.parametrize("spoke", [False, True])
+def test_a_result_pushed_out_by_the_bounds_before_it_is_confirmed_is_named(
+    spoke: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(fermion, "_REMEMBERED_COUNT", 1)
+
+    async def scenario() -> None:
+        first = Peer()
+        async with serving(first, config=FermionClientConfig(result_queue_size=1)) as node:
+            if spoke:
+                await heard(node, first)
+            for name in ("one", "two", "three"):
+                await node._deliver(failure(name, text=LONG))
+            await node._deliver(result("four", LONG))
+            await node._deliver(result("five", LONG))
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [len(lines(caplog, n)) for n in ("one", "two", "four")] == [1, 1, 0]
+
+
+def test_the_former_failure_of_a_task_that_runs_again_is_not_sent_again() -> None:
+    class Fails(Answers):
+        async def handle(self, context: Any) -> dict[str, Any]:
+            self.commands.append(context.command)
+            if len(self.commands) == 1:
+                raise RuntimeError("first run")
+            await asyncio.Event().wait()
+            return {}
+
+    async def scenario() -> None:
+        first, second = Peer(), Peer()
+        handler = Fails()
+        async with serving(first, second, handlers=(handler,)) as node:
+            again = {"t": "command", "correlationId": "c-1", "action": "ANSWER", "stepId": "s", "taskId": "1", "payload": {}}
+            first.says(again)
+            await until(lambda: first.names == ["1"], "the failure")
+            first.says(again)
+            await until(lambda: len(handler.commands) == 2, "the second run")
+            first.end("CONNECTION_ENDED")
+            await settled(node, second)
+            assert second.names == [], "it would end the new run"
+
+    play(scenario)
+
+
+def test_a_stop_counts_the_results_sent_to_a_fermion_that_said_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        async with serving(Peer()) as node:
+            await node._deliver(failure("failed"))
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert "fermion-node=shutdown node=a-0 results=1 sent, not confirmed" in [r.getMessage() for r in caplog.records]
