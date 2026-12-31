@@ -39,13 +39,13 @@ class Peer(Link):
         self.closed_by_peer = False
         self.on_long = on_long
 
-    def end(self, how: str) -> None:
-        """``close``, ``cut``, or the ``code`` of an ``error`` without ``correlationId``."""
+    def end(self, how: str | None) -> None:
+        """``close``, ``cut``, or the ``code`` (``None``: none) of an ``error`` without ``correlationId``."""
         if how in ("close", "cut"):
             self.closed_by_peer = how == "close"
             self.closed.set()
         else:
-            self.says({"t": "error", "message": "bye", "code": how})
+            self.says({"t": "error", "message": "bye"} | ({} if how is None else {"code": how}))
 
     def says(self, frame: dict[str, Any]) -> None:
         self.inbox.put_nowait(json.dumps(frame))
@@ -341,7 +341,7 @@ def test_a_short_result_is_never_given_up() -> None:
 
 def test_a_connection_fermion_ends_without_a_known_code_is_a_cut_even_when_it_closes_it_too() -> None:
     class Ends(Peer):
-        def end(self, how: str) -> None:
+        def end(self, how: str | None) -> None:
             self.speaks()
             super().end(how)
             self.closed_by_peer = True
@@ -446,9 +446,8 @@ def test_a_result_held_back_that_the_connection_ends_on_has_one_more_loss(monkey
 
 # ----- the last word of fermion -----
 
+NO_CODE: list[dict[str, Any]] = [{}, {"code": None}]
 UNKNOWN_CODES: list[dict[str, Any]] = [
-    {},
-    {"code": None},
     {"code": 401},
     {"code": ["SIGN_IN_REFUSED"]},
     {"code": {}},
@@ -456,21 +455,37 @@ UNKNOWN_CODES: list[dict[str, Any]] = [
 ]
 
 
-@pytest.mark.parametrize("code", UNKNOWN_CODES)
+@pytest.mark.parametrize("code", [*NO_CODE, *UNKNOWN_CODES])
 @pytest.mark.parametrize("spoke", [True, False])
-def test_an_unknown_code_is_never_read_as_a_refusal(code: dict[str, Any], spoke: bool) -> None:
+def test_an_unknown_code_is_never_read_as_a_refusal(code: dict[str, Any], spoke: bool, caplog: pytest.LogCaptureFixture) -> None:
+    """Without a code and with nothing said before, it is most often one (an older fermion): only then may a busy leave again."""
+    all_again = code in NO_CODE and not spoke
+
     async def scenario() -> None:
         first, second = Peer(), Peer()
         async with serving(first, second) as node:
-            for sent in (result("long", LONG), result("short"), result("bare", task_id=False), failure("failed")):
+            for sent in (
+                result("long", LONG),
+                failure("guarded", fermion.BUSY, LONG),
+                result("short"),
+                result("bare", task_id=False),
+                failure("failed"),
+                failure("busy", fermion.BUSY),
+            ):
                 await node._deliver(sent)
             if spoke:
                 await heard(node, first)
             first.says({"t": "error", "message": "bye", **code})
             await settled(node, second)
-            assert second.names == (["long"] if spoke else ["short", "bare", "failed", "long"])
+            if all_again:
+                assert second.names == ["short", "bare", "failed", "busy", "long", "guarded"]
+            else:
+                assert second.names == (["long"] if spoke else ["short", "failed", "long"])
 
-    play(scenario)
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [len(lines(caplog, n)) for n in ("guarded", "busy")] == ([0, 0] if all_again else [1, 1])
+    assert len(lines(caplog, "bare")) == (0 if all_again or spoke else 1)
 
 
 def test_a_refused_sign_in_counts_no_loss_and_everything_is_sent_again() -> None:
@@ -551,11 +566,11 @@ def test_a_waiting_result_over_the_bound_once_the_connection_ended_is_dropped() 
 @pytest.mark.parametrize("text", ["no", LONG], ids=["short", "long"])
 @pytest.mark.parametrize(
     ("ending", "again"),
-    [("CONNECTION_ENDED", False), ("SIGN_IN_REFUSED", True), ("UNHEARD_OF", True)],
-    ids=["ended", "refused", "unknown"],
+    [("CONNECTION_ENDED", False), ("SIGN_IN_REFUSED", True), ("UNHEARD_OF", False), (None, True)],
+    ids=["ended", "refused", "unknown", "no-code"],
 )
-def test_a_busy_or_an_interrupted_is_named_and_not_sent_again_after_a_signed_in_connection(
-    kind: str, text: str, ending: str, again: bool, caplog: pytest.LogCaptureFixture
+def test_a_busy_or_an_interrupted_is_named_and_not_sent_again_unless_the_sign_in_was_refused(
+    kind: str, text: str, ending: str | None, again: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     async def scenario() -> None:
         outage, first, second = Peer(), Peer(), Peer()
@@ -574,6 +589,174 @@ def test_a_busy_or_an_interrupted_is_named_and_not_sent_again_after_a_signed_in_
         play(scenario)
     assert len(lines(caplog, "guarded")) == (0 if again else 1)
     assert LONG not in caplog.text
+
+
+@pytest.mark.parametrize("kind", [fermion.BUSY, fermion.INTERRUPTED])
+@pytest.mark.parametrize("text", ["no", LONG], ids=["short", "long"])
+@pytest.mark.parametrize("ending", ["cut", "close"])
+@pytest.mark.parametrize("spoke", [True, False])
+def test_a_busy_or_an_interrupted_is_named_and_not_sent_again_after_a_connection_that_ends_without_a_word(
+    kind: str, text: str, ending: str, spoke: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fermion says nothing when it applies one: a cut does not tell that it did not."""
+
+    async def scenario() -> None:
+        first, second = Peer(), Peer()
+        async with serving(first, second) as node:
+            if spoke:
+                await heard(node, first)
+            await node._deliver(failure("guarded", kind, text))
+            await node._deliver(failure("ordinary", text=LONG))
+            first.end(ending)
+            await settled(node, second)
+            assert second.names == ["ordinary"]
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert len(lines(caplog, "guarded")) == 1
+    assert LONG not in caplog.text
+
+
+@pytest.mark.parametrize("text", ["no", LONG], ids=["short", "long"])
+def test_a_busy_that_was_never_written_is_sent_after_the_next_hello(text: str, caplog: pytest.LogCaptureFixture) -> None:
+    class Breaks(Peer):
+        """Its connection is lost while the node sends."""
+
+        async def send(self, message: str) -> None:
+            if '"t":"result"' in message:
+                self.end("cut")
+            await super().send(message)
+
+    async def scenario() -> None:
+        first, second, third = Peer(), Breaks(), Peer()
+        async with serving(first, second, third) as node:
+            first.end("cut")
+            await until(lambda: not node.connected, "the end")
+            await node._deliver(failure("kept", fermion.BUSY, text))  # offline, then on a connection that does not take it
+            await until(lambda: third.names == ["kept"], "the connection that takes it")
+            assert (second.names, node.sessions) == ([], 3)
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [line for line in lines(caplog, "kept") if "result-unknown" in line] == []
+
+
+def test_a_busy_whose_connection_is_lost_once_it_was_handed_to_the_network_is_not_sent_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Full(Peer):
+        """Says whether it is open, as the node's own connection; the network has the frame, and makes the sender wait."""
+
+        @property
+        def is_open(self) -> bool:
+            return not self.closed.is_set()
+
+    async def scenario() -> None:
+        first, second = Full(stalls=lambda frame: isinstance(frame, Result)), Peer()
+        async with serving(first, second) as node:
+            sending = asyncio.create_task(node._deliver(failure("busy", fermion.BUSY)))
+            await asyncio.sleep(0.05)
+            first.end("cut")
+            await sending
+            await settled(node, second)
+            assert (second.names, node.queued_result_count) == ([], 0)
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert len([line for line in lines(caplog, "busy") if "result-unknown" in line]) == 1
+
+
+@pytest.mark.parametrize("written", [True, False], ids=["whole", "half"])
+def test_a_long_busy_given_up_is_sent_again_only_when_its_last_frame_did_not_leave(
+    written: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        size = 100_000 if written else 8_000_000  # what the network takes, or not
+        async with server.listening() as url, running(url, Answers(), config=FermionClientConfig(send_timeout=0.2)) as node:
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            await node._deliver(failure("busy", fermion.BUSY, noise(size)))
+            assert node.queued_result_count == (0 if written else 1)
+            peer.transport.abort()
+            await until(lambda: node.sessions == 2 and node.connected, "the next connection")
+            if not written:
+                await until(lambda: bool(server.of(Result)), "the result")
+            await asyncio.sleep(0.1)
+            assert len(server.of(Result)) == (0 if written else 1)
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert len([line for line in lines(caplog, "busy") if "result-unknown" in line]) == (1 if written else 0)
+
+
+@pytest.mark.parametrize("ending", ["cut", "CONNECTION_ENDED", None])
+def test_a_busy_whose_send_stalled_is_not_sent_again(ending: str | None, caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        first, second = Peer(stalls=lambda frame: isinstance(frame, Result)), Peer()
+        async with serving(first, second, config=FermionClientConfig(send_timeout=0.05)) as node:
+            await heard(node, first)
+            await node._deliver(failure("busy", fermion.BUSY))
+            first.end(ending)
+            await settled(node, second)
+            assert (second.names, node.queued_result_count) == ([], 0)
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert len([line for line in lines(caplog, "busy") if "result-unknown" in line]) == 1
+
+
+@pytest.mark.parametrize("ending", ["cut", "SIGN_IN_REFUSED", None])
+@pytest.mark.parametrize("kind", [fermion.BUSY, None], ids=["busy", "failure"])
+def test_a_stalled_result_of_a_task_that_came_back_and_runs_is_forgotten(ending: str | None, kind: str | None) -> None:
+    class Second(Answers):
+        async def handle(self, context: Any) -> dict[str, Any]:
+            self.commands.append(context.command)
+            if len(self.commands) == 1:
+                raise fermion.SkillFailure(kind, "full") if kind else RuntimeError("first run")
+            await asyncio.Event().wait()
+            return {}
+
+    async def scenario() -> None:
+        first, second = Peer(stalls=lambda frame: isinstance(frame, Result)), Peer()
+        handler = Second()
+        async with serving(first, second, handlers=(handler,), config=FermionClientConfig(send_timeout=0.05)) as node:
+            again = {"t": "command", "correlationId": "c-1", "action": "ANSWER", "stepId": "s", "taskId": "1", "payload": {}}
+            first.says(again)
+            await until(lambda: node.queued_result_count == 1 and not node._results._lock.locked(), "the send given up")
+            first.says(again)
+            await until(lambda: len(handler.commands) == 2, "the second run")
+            first.end(ending)
+            await settled(node, second)
+            assert second.names == [], "it would answer the new command"
+
+    play(scenario)
+
+
+def test_a_result_that_waits_for_a_task_that_runs_again_is_forgotten() -> None:
+    class Second(Answers):
+        async def handle(self, context: Any) -> dict[str, Any]:
+            await super().handle(context)
+            await asyncio.Event().wait()
+            return {}
+
+    async def scenario() -> None:
+        first, second, third = Peer(), Peer(), Peer()
+        handler = Second()
+        async with serving(first, second, third, handlers=(handler,)) as node:
+            for name in ("one", "two"):
+                await node._deliver(failure(name, text=LONG))
+            first.end("cut")
+            await settled(node, second)
+            assert second.names == ["one"], "the other waits behind it"
+            second.says(json.loads(to_json(task("two"))))
+            await until(lambda: len(handler.commands) == 1, "its new run")
+            second.end("cut")
+            await settled(node, third)
+            await asyncio.sleep(1.5 * UNHEARD)
+            assert third.names == ["one"]
+
+    play(scenario)
 
 
 # ----- what was sent just before the end, or long before a late refusal -----
@@ -760,6 +943,30 @@ def test_a_short_result_whose_send_stalled_waits_for_the_next_connection_when_no
             first.end("close")
             await until(lambda: second.names == ["t-1"], "the next connection")
             assert node.queued_result_count == 0
+
+    play(scenario)
+
+
+@pytest.mark.parametrize("asks", [False, True])
+def test_a_stalled_short_result_holds_back_a_long_one_already_lost_only_when_a_ping_asks_for_it(asks: bool) -> None:
+    """Without an ``ask`` (a connector of one's own), nothing will ever say that the short one arrived."""
+
+    class Asks(Peer):
+        def ask(self, _receipt: Any) -> None:
+            """Never answered."""
+
+    async def scenario() -> None:
+        first = Peer()
+        second = (Asks if asks else Peer)(stalls=lambda frame: isinstance(frame, Result) and frame.task_id == "short")
+        async with serving(first, second, config=FermionClientConfig(send_timeout=0.05)) as node:
+            for name in ("one", "two"):
+                await node._deliver(result(name, LONG))
+            first.end("cut")
+            await settled(node, second)
+            await node._deliver(result("short"))
+            assert (second.names, node.queued_result_count) == (["one"], 2)
+            await asyncio.sleep(2 * UNHEARD)  # the first one is confirmed
+            assert second.names == (["one"] if asks else ["one", "two"])
 
     play(scenario)
 
