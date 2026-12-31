@@ -32,9 +32,10 @@ import ipaddress
 import json
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from datetime import UTC, datetime, time, timedelta
 from enum import Enum
@@ -699,6 +700,23 @@ def _internal(host: str) -> bool:
     return address.is_loopback or address.is_private or address.is_link_local
 
 
+def _without_user(address: str) -> str:
+    """``address`` without its user name and password, for a log line or an error. Everything up to the last ``@`` goes,
+    since a password may hold a ``/``: an address with an ``@`` in its path loses its host here, never in use."""
+    scheme, separator, rest = address.partition("://")
+    return scheme + separator + rest.rpartition("@")[2] if separator else address.rpartition("@")[2]
+
+
+def _told(error: BaseException, url: str, shown: str) -> str:
+    """The text of ``error``, which may quote ``url`` or a proxy's address, without a user name or password."""
+    if isinstance(error, ValueError) and url != shown:
+        return type(error).__name__  # the port of a badly cut address is a piece of the password
+    return _USER_PART.sub("://", str(error).replace(url, shown))
+
+
+_USER_PART = re.compile(r"://\S*@")
+
+
 def ws_url(base: str, app_id: str, node_id: str) -> str:
     """The node URL: ``http(s)``/``ws(s)`` base without a path, then ``/ws/fermion/<app>-<node>``.
 
@@ -706,7 +724,11 @@ def ws_url(base: str, app_id: str, node_id: str) -> str:
     accepted, ``http``/``ws`` only toward a loopback, private or link-local address (the internal service URLs the
     platform injects, a laboratory, the tests); any other plaintext URL raises :class:`ValueError`.
     """
-    parts = urlsplit(base.rstrip("/"))
+    shown = _without_user(base)
+    try:
+        parts = urlsplit(base.rstrip("/"))
+    except ValueError:  # its message may quote the address
+        raise ValueError(f"fermion URL '{shown}' is not a valid address") from None
     scheme = parts.scheme.lower()
     host = parts.hostname or ""
     if scheme in _SECURE:
@@ -714,12 +736,16 @@ def ws_url(base: str, app_id: str, node_id: str) -> str:
     elif scheme in _PLAIN:
         if not _internal(host):
             raise ValueError(
-                f"fermion URL '{base}': plaintext is accepted only toward a loopback or private address, use https://"
+                f"fermion URL '{shown}': plaintext is accepted only toward a loopback or private address, use https://"
             )
         ws = _PLAIN[scheme]
     else:
-        raise ValueError(f"fermion URL '{base}' is not http(s):// nor ws(s)://")
-    return f"{ws}://{parts.netloc}{parts.path}/ws/fermion/{app_id}-{node_id}"
+        raise ValueError(f"fermion URL '{shown}' is not http(s):// nor ws(s)://")
+    return f"{ws}://{parts.netloc}{parts.path}{_node_path(app_id, node_id)}"
+
+
+def _node_path(app_id: str, node_id: str) -> str:
+    return f"/ws/fermion/{app_id}-{node_id}"
 
 
 Connector = Callable[[str], Any]
@@ -787,6 +813,18 @@ _MAX_MESSAGE_BYTES = 80 * 1024 * 1024
 """Longest message accepted from fermion, in one frame or several (fermion's own limit is 50 MB)."""
 
 
+class _AboveDebug(logging.LoggerAdapter[logging.Logger]):
+    """The logger given to ``websockets``: the library's own one, without its DEBUG lines. They hold every frame (the token in the
+    first one, then what the tasks carry) and the headers of the handshake (the password of the address, in base 64). It belongs
+    to the connection: no level or handler the application sets, before or after, brings them back."""
+
+    def isEnabledFor(self, level: int) -> bool:
+        return level > logging.DEBUG and super().isEnabledFor(level)
+
+    def process(self, msg: Any, kwargs: MutableMapping[str, Any]) -> tuple[Any, MutableMapping[str, Any]]:
+        return msg, kwargs  # keeps the connection the library names in ``extra``
+
+
 def _websockets_connect(url: str) -> Any:
     try:
         from websockets.asyncio.client import connect
@@ -794,11 +832,15 @@ def _websockets_connect(url: str) -> Any:
         from gluonify._frames import FramedConnection
     except ImportError as e:  # pragma: no cover - depends on the installed extra
         raise ImportError('FermionNode needs the extra: pip install "gluonify[fermion]"') from e
-    if url.startswith("wss://"):
-        return connect(
-            url, max_size=_MAX_MESSAGE_BYTES, ping_interval=20, ssl=client_context(), create_connection=FramedConnection
-        )
-    return connect(url, max_size=_MAX_MESSAGE_BYTES, ping_interval=20, create_connection=FramedConnection)
+    options: dict[str, Any] = {"ssl": client_context()} if url.startswith("wss://") else {}
+    return connect(
+        url,
+        max_size=_MAX_MESSAGE_BYTES,
+        ping_interval=20,
+        create_connection=FramedConnection,
+        logger=_AboveDebug(logging.getLogger("websockets.client"), {}),
+        **options,
+    )
 
 
 DEFAULT_RESULT_QUEUE_BYTES = 16 * 1024 * 1024
@@ -1708,6 +1750,8 @@ class FermionNode:
     ) -> None:
         settings = config or FermionClientConfig()
         self.url = ws_url(url, app_id, node_id)
+        path = _node_path(app_id, node_id)
+        self._shown_url = _without_user(self.url.removesuffix(path)) + path
         self.app_id = app_id
         self.node_id = node_id
         self._token = token
@@ -1736,7 +1780,7 @@ class FermionNode:
         self.sessions = 0
 
     def __repr__(self) -> str:
-        return f"FermionNode(url={self.url!r}, skills={sorted(self._handlers)})"
+        return f"FermionNode(url={self._shown_url!r}, skills={sorted(self._handlers)})"
 
     @property
     def connected(self) -> bool:
@@ -1872,7 +1916,7 @@ class FermionNode:
                 async with self._connect(self.url) as ws:
                     await self._session(ws)
             except Exception as e:
-                log.warning("fermion-node=connect url=%s error=%s", self.url, e)
+                log.warning("fermion-node=connect url=%s error=%s", self._shown_url, _told(e, self.url, self._shown_url))
             finally:
                 self._ws = None
             if self._stop.is_set():
@@ -1908,7 +1952,7 @@ class FermionNode:
                 await ws.send(to_json(self.hello()))
             self._ws = ws
             self.sessions += 1
-            log.info("fermion-node=connected url=%s", self.url)
+            log.info("fermion-node=connected url=%s", self._shown_url)
             await self._results.replay(ws)
             while self._starts.waiting:
                 await self._send_start(ws, self._starts.waiting[0])  # which takes it out
