@@ -7,7 +7,7 @@ needs ``websockets`` (extra ``gluonify[fermion]``) and is imported only when a c
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection
@@ -46,6 +46,16 @@ class FramedConnection(ClientConnection):
             await super().send(message, text=text)
             return
         await self._send_whole(super().send(fragments(data), text=text is not False))
+
+    async def send_whole(self, message: str, leaves: Callable[[], None]) -> None:
+        """Sends a long text and calls ``leaves`` just before its last frame, also when the caller has given up: from there on the
+        peer may have the whole message. Not called when the connection ended before."""
+        await self._send_whole(super().send(self._announced(message.encode(), leaves), text=True))
+
+    def _announced(self, data: bytes, leaves: Callable[[], None]) -> Iterator[bytes]:
+        yield from fragments(data)
+        if self.is_open:  # the library asks for a next piece, then writes the frame that ends the message
+            leaves()
 
     async def send_asking(self, message: str, receipt: _Receipt) -> None:
         """Sends a long text, then a ping, and notes in ``receipt`` that it started and when the peer answered: that answer comes

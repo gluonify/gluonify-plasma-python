@@ -559,12 +559,14 @@ def to_json(msg: FermionMsg) -> str:
     return json.dumps({"t": msg.T, **msg.to_dict()}, separators=(",", ":"), ensure_ascii=False)
 
 
-def _writable(msg: FermionMsg) -> None:
-    """Raises when ``msg`` cannot be written; the error does not repeat its content."""
+def _written(msg: FermionMsg) -> str:
+    """The text of ``msg``. Raises when it cannot be written; the error does not repeat its content."""
+    frame = to_json(msg)
     try:
-        to_json(msg).encode()
+        frame.encode()
     except UnicodeEncodeError as e:
         raise ValueError(f"the {msg.T} frame holds half of a surrogate pair at character {e.start}: not a UTF-8 text") from None
+    return frame
 
 
 def from_json(text: str | bytes) -> FermionMsg:
@@ -802,6 +804,9 @@ def _websockets_connect(url: str) -> Any:
 DEFAULT_RESULT_QUEUE_BYTES = 16 * 1024 * 1024
 """Default bound on the total UTF-8 size of the results waiting for a connection (Java
 ``gluonify.fermion.client.result-queue-bytes``, ``16M``)."""
+
+_NAMED = 100
+"""How many starts one log line names; the others are counted (Java ``SentStarts.NAMED``)."""
 
 _REMEMBERED_COUNT = 100
 """Bound on the number of successful results remembered after they were sent (Java ``ResultOutbox.REMEMBERED_COUNT``)."""
@@ -1562,6 +1567,109 @@ async def _wait(event: asyncio.Event, delay: float | None) -> None:
         return
 
 
+@dataclass(slots=True, eq=False)
+class _WrittenStart:
+    """A start: its ``correlationId`` and its text, written once: fermion ignores a copy only when nothing in it changed.
+    Compared by identity."""
+
+    correlation_id: str
+    frame: str
+    handed: bool = False
+    """Whether the connection held now may have been given its last byte: fermion can then have received it."""
+
+    @property
+    def long(self) -> bool:
+        """Whether it takes several frames."""
+        return len(self.frame.encode()) > _FRAGMENT_BYTES
+
+
+class _Names:
+    """How many starts, and the ``correlationId`` of the first :data:`_NAMED`: for one log line, never what they hold."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self._first: list[str] = []
+
+    def add(self, start: _WrittenStart) -> None:
+        self.count += 1
+        if len(self._first) < _NAMED:
+            self._first.append(start.correlation_id)
+
+    def __str__(self) -> str:
+        more = self.count - len(self._first)
+        return ", ".join(self._first) + (f" and {more} more" if more else "")
+
+
+class _StartOutbox:
+    """The starts on their way to fermion, as Java's ``SentStarts``. One waits in ``waiting`` until its last byte is given to a
+    connection. It is then *followed* until fermion says something about an execution, which it does only on a connection it
+    accepted. It is sent again only when fermion says that it refused that connection: a copy of a start whose execution is over
+    would run it again in full. Nothing waits here."""
+
+    def __init__(self, bound: int) -> None:
+        self._bound = bound
+        self.waiting: list[_WrittenStart] = []
+        self._followed: list[_WrittenStart] = []
+        self._names = _Names()
+        self._beyond = _Names()
+
+    @property
+    def full(self) -> bool:
+        return len(self.waiting) >= self._bound
+
+    def handed(self, start: _WrittenStart) -> None:
+        """The connection is about to be given the last byte of ``start``: it no longer waits, whatever its send then says."""
+        if start.handed:
+            return
+        start.handed = True
+        if start in self.waiting:
+            self.waiting.remove(start)
+        self._names.add(start)
+        if len(self._followed) < self._bound:
+            self._followed.append(start)
+        else:
+            self._beyond.add(start)
+
+    def heard(self, correlation_id: str) -> None:
+        """Fermion said something about an execution: it accepted the connection, and that execution must not start again."""
+        self._forget()
+        for start in [s for s in self.waiting if s.correlation_id == correlation_id]:
+            self.waiting.remove(start)
+            log.info(
+                "fermion-node=start-dropped correlationId=%s: fermion already answered for it, not sent again", correlation_id
+            )
+
+    def refused(self) -> None:
+        """Fermion never signed the connection in, so it applied nothing: the starts followed wait again, before the others."""
+        for start in self._followed:
+            start.handed = False
+        self.waiting[:0] = self._followed
+        if self._beyond.count:
+            log.warning(
+                "fermion-node=starts-lost count=%d correlationIds=%s: fermion refused their connection, so it did not start them,"
+                " and more than queue_size had been sent: submit them again",
+                self._beyond.count,
+                self._beyond,
+            )
+        self._forget()
+
+    def lost(self) -> None:
+        """The connection ended in any other way: names the starts followed, once."""
+        if self._names.count:
+            log.warning(
+                "fermion-node=start-unknown count=%d correlationIds=%s: their connection ended, fermion may have started them;"
+                " not sent again, look for their executions first",
+                self._names.count,
+                self._names,
+            )
+        self._forget()
+
+    def _forget(self) -> None:
+        self._followed = []
+        self._names = _Names()
+        self._beyond = _Names()
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class _Running:
     """A task running here: its handler and its context. Compared by identity (``eq=False``): two deliveries of one step without
@@ -1574,11 +1682,12 @@ class _Running:
 class FermionNode:
     """A Python process as a fermion node. Call :meth:`run` in a task; :meth:`stop` ends it.
 
-    ``queue_size`` (100): ``start`` frames kept during an outage. ``config`` (:class:`FermionClientConfig`): the result queue's
-    bounds, the send timeout and the gluonify-matrix bundle version announced in :class:`Hello` (when absent or blank, the
-    environment variable ``GLUONIFY_FERMION_CLIENT_MATRIX``, :data:`ENV_MATRIX`, read at construction; neither: nothing
-    announced). Only a release version ``x.y.z`` is announced, in its canonical form; an unfiltered placeholder or another value
-    is announced as nothing, with one log line that says why."""
+    ``queue_size`` (100): ``start`` frames kept during an outage, and those kept in case fermion refuses the connection they
+    were sent on. ``config`` (:class:`FermionClientConfig`): the result queue's bounds, the send timeout and the gluonify-matrix
+    bundle version announced in :class:`Hello` (when absent or blank, the environment variable
+    ``GLUONIFY_FERMION_CLIENT_MATRIX``, :data:`ENV_MATRIX`, read at construction; neither: nothing announced). Only a release
+    version ``x.y.z`` is announced, in its canonical form; an unfiltered placeholder or another value is announced as nothing,
+    with one log line that says why."""
 
     def __init__(
         self,
@@ -1609,11 +1718,10 @@ class FermionNode:
         self._open_api_url = open_api_url
         self._reconnect = reconnect_interval
         self._heartbeat = heartbeat_interval
-        self._queue_size = queue_size
         self._send_timeout = settings.send_timeout
         self._progress_timeout = min(settings.send_timeout, _PROGRESS_TIMEOUT)
         self._connect = connector
-        self._pending: list[Start] = []
+        self._starts = _StartOutbox(queue_size)
         self._ws: Any = None
         self._lock = asyncio.Lock()
         self._running: dict[str, _Running] = {}
@@ -1636,7 +1744,9 @@ class FermionNode:
 
     @property
     def pending_count(self) -> int:
-        return len(self._pending)
+        """The starts that wait to be sent. One given to the network is not counted, although it waits again if fermion then says
+        that it refused the connection."""
+        return len(self._starts.waiting)
 
     @property
     def queued_result_count(self) -> int:
@@ -1680,27 +1790,47 @@ class FermionNode:
 
         A start that cannot be written is refused at once and never queued: ``ValueError`` for a text that holds half of a
         surrogate pair (it has no UTF-8 form), ``TypeError`` for a value that is not JSON. So is one without a ``correlation_id``
-        (``ValueError``): fermion could only answer it by an error that names no execution, which ends the connection."""
+        (``ValueError``): fermion could only answer it by an error that names no execution, which ends the connection.
+
+        The frame is written here, once: a payload changed afterwards changes nothing. Once given to the network it is sent again
+        only if fermion says that it refused the connection; lost otherwise, it is named by a warning (``start-unknown``), also
+        when this method raised nothing."""
         if not correlation_id:
             raise ValueError("a start needs a correlation_id")
-        start = Start(workflow, correlation_id, global_transaction_id, dict(payload or {}), organization)
-        _writable(start)
+        text = _written(Start(workflow, correlation_id, global_transaction_id, dict(payload or {}), organization))
+        start = _WrittenStart(correlation_id, text)
         async with self._lock:
             ws = self._ws
-            if ws is not None and not self._pending:
+            if ws is not None and not self._starts.waiting:
                 try:
                     await self._send_start(ws, start)
                     return
                 except Exception as e:
-                    log.warning("fermion-node=send correlationId=%s error=%s, queued", correlation_id, e)
-            if len(self._pending) >= self._queue_size:
-                raise FermionQueueFullError(f"fermion is unreachable and {self._queue_size} start frames already wait")
-            self._pending.append(start)
+                    fate = "may have left, not queued" if start.handed else "queued"
+                    log.warning("fermion-node=send correlationId=%s error=%r, %s", correlation_id, e, fate)
+                    if start.handed:
+                        return
+            if self._starts.full:
+                raise FermionQueueFullError(f"fermion is unreachable and {len(self._starts.waiting)} start frames already wait")
+            self._starts.waiting.append(start)
 
-    async def _send_start(self, ws: Any, start: Start) -> None:
-        """Sends a start, bounded. Unlike a result it is not confirmed: fermion does not recognise one it already received, and a
-        start sent twice could run its workflow twice."""
-        await self._send_noting(ws, to_json(start), self._send_timeout)
+    async def _send_start(self, ws: Any, start: _WrittenStart) -> None:
+        """Sends a start, bounded, and notes when its last byte is given to the connection: from there on it may have arrived,
+        even when this fails. No ping confirms it: fermion answers nothing for a start it took."""
+        try:
+            async with asyncio.timeout(self._send_timeout):
+                send_whole = getattr(ws, "send_whole", None) if start.long else None
+                if send_whole is not None:
+                    await send_whole(start.frame, lambda: self._starts.handed(start))
+                    return
+                await _finish(ws)  # its turn: a frame is written as soon as its send begins
+                if getattr(ws, "is_open", True):
+                    self._starts.handed(start)
+                await ws.send(start.frame)
+                self._starts.handed(start)
+        finally:
+            if start.long:
+                self._results.other_long_sent()
 
     async def _send_noting(self, ws: Any, frame: str, bound: float) -> None:
         """Sends a frame that is not a result; a long one is noted: a close that follows may be its own."""
@@ -1725,8 +1855,9 @@ class FermionNode:
         for task in self._tasks:
             task.cancel()
         node = f"{self.app_id}-{self.node_id}"
-        if self._pending:
-            log.warning("fermion-node=shutdown node=%s pending=%d not submitted", node, len(self._pending))
+        if self._starts.waiting:
+            log.warning("fermion-node=shutdown node=%s pending=%d not submitted", node, len(self._starts.waiting))
+        self._starts.lost()
         if self._results.waiting:
             log.warning("fermion-node=shutdown node=%s results=%d not delivered", node, self._results.waiting)
         if self._results.unsettled:
@@ -1748,11 +1879,20 @@ class FermionNode:
                 break
             if ws is not None:
                 await self._read_last_word(ws)
+                await self._settle_starts()
                 await self._results.ended(self._ending, bool(getattr(ws, "closed_by_peer", False)))
             try:
                 await asyncio.wait_for(self._stop.wait(), self._reconnect)
             except TimeoutError:
                 continue
+
+    async def _settle_starts(self) -> None:
+        """What becomes of the starts sent on the connection that ended, as fermion's README § 5 asks."""
+        async with self._lock:  # a send that was under way has failed
+            if self._ending is _Ending.NEVER_SIGNED_IN:
+                self._starts.refused()
+            else:
+                self._starts.lost()
 
     async def _session(self, ws: Any) -> None:
         """``auth`` and ``hello``, then, in this order, the results that waited, the queued starts, one heartbeat per task still
@@ -1770,9 +1910,8 @@ class FermionNode:
             self.sessions += 1
             log.info("fermion-node=connected url=%s", self.url)
             await self._results.replay(ws)
-            while self._pending:
-                await self._send_start(ws, self._pending[0])
-                self._pending.pop(0)
+            while self._starts.waiting:
+                await self._send_start(ws, self._starts.waiting[0])  # which takes it out
             # the frames are written before the first send: a task that ends during one leaves the running set meanwhile
             beats = [to_json(Progress.of(running.context.command)) for running in self._running.values()]
             for beat in beats:
@@ -1816,6 +1955,8 @@ class FermionNode:
             await _call(self._on_error, msg.correlation_id, msg.message)
             return None
         self._results.accept()
+        if isinstance(msg, Command | Done | Error) and msg.correlation_id:
+            self._starts.heard(msg.correlation_id)
         return msg
 
     async def _receive(self, raw: str | bytes, ws: Any) -> None:

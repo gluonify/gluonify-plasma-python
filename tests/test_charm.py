@@ -863,3 +863,54 @@ def test_keys_at_an_address_that_is_not_charms_need_an_issuer(charm: FakeCharm) 
     signed = charm.token()
     with pytest.raises(charm_module.KeysUnavailableError, match="GLUONIFY_OIDC_ISSUER"):
         v.verify(signed)
+
+
+@pytest.mark.parametrize("suffix", ["?x=1", "/", "/more", "#k"])
+def test_an_address_that_only_begins_as_charms_needs_an_issuer(charm: FakeCharm, suffix: str) -> None:
+    certs = "http://charm/realms/gluonify/protocol/openid-connect/certs"
+    CharmVerifier(certs, audience="a", fetch=charm.jwks)
+    with pytest.raises(GluonifyServicesError, match="GLUONIFY_OIDC_ISSUER"):
+        CharmVerifier(certs + suffix, audience="a", fetch=charm.jwks)
+
+
+def test_discovery_is_read_once_whatever_the_time_that_passes(charm: FakeCharm, clock: Any) -> None:
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks, clock=clock)
+    signed = charm.token(aud="gluonify-shop")
+    for wait in (0, 0.5, 1.5, 30, 1000):  # past the interval of the failed attempts, then past the age of the keys
+        clock.now += wait
+        assert v.verify(signed).subject == "ada"
+    assert charm.discoveries == [DISCOVERY]
+
+
+@pytest.mark.parametrize("change", [lambda iss: iss + "/", str.upper, lambda iss: iss.replace("http", "HTTP", 1)])
+def test_the_announced_issuer_is_compared_character_for_character(charm: FakeCharm, change: Any) -> None:
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks)
+    with pytest.raises(InvalidTokenError, match="another issuer"):
+        v.verify(charm.token(aud="gluonify-shop", iss=change(ISS)))
+    charm.discovery = {"issuer": change(ISS), "jwks_uri": "x"}
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks)
+    with pytest.raises(InvalidTokenError, match="another issuer"):
+        v.verify(charm.token(aud="gluonify-shop"))
+    assert v.verify(charm.token(aud="gluonify-shop", iss=change(ISS))).subject == "ada"
+
+
+def test_an_issuer_configured_afterwards_replaces_the_announced_one(charm: FakeCharm) -> None:
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks)
+    announced = charm.token(aud="gluonify-shop")
+    v.verify(announced)
+    v.issuer = ORG_ISS
+    with pytest.raises(InvalidTokenError, match="another issuer"):
+        v.verify(announced)
+    assert v.verify(charm.token(aud="gluonify-shop", iss=ORG_ISS)).subject == "ada"
+
+
+def test_after_the_issuer_of_charm_changed_new_tokens_are_refused_until_the_restart(charm: FakeCharm, clock: Any) -> None:
+    v = CharmVerifier.from_env(platform_env(), fetch=charm.jwks, clock=clock)
+    old, new = charm.token(aud="gluonify-shop"), charm.token(aud="gluonify-shop", iss="https://new/realms/gluonify")
+    v.verify(old)
+    charm.discovery = {"issuer": "https://new/realms/gluonify", "jwks_uri": "x"}
+    clock.now += 1000
+    with pytest.raises(InvalidTokenError, match="another issuer"):
+        v.verify(new)
+    assert v.verify(old).subject == "ada"
+    assert CharmVerifier.from_env(platform_env(), fetch=charm.jwks, clock=clock).verify(new).subject == "ada"

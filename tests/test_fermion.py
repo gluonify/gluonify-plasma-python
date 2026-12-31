@@ -630,19 +630,20 @@ def test_starts_are_sent_queued_during_an_outage_replayed_and_bounded() -> None:
     play(scenario)
 
     async def outage() -> None:
-        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", reconnect_interval=0.01)
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", reconnect_interval=0.01, queue_size=2)
         await node.start_workflow("w", "q1")
         await node.start_workflow("w", "q2")
         assert node.pending_count == 2
-        node._queue_size = 2
         with pytest.raises(FermionQueueFullError):
             await node.start_workflow("w", "q3")
 
         class Broken:
+            is_open = False
+
             async def send(self, message: str) -> None:
                 raise ConnectionError("gone")
 
-        node._pending.clear()
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
         node._ws = Broken()
         await node.start_workflow("w", "q4")
         assert node.pending_count == 1, "a failed send is queued"
@@ -1298,8 +1299,8 @@ def test_the_stop_is_not_held_back_by_a_start_stalled_under_the_lock() -> None:
         await asyncio.sleep(0.02)
         assert not start.done(), "the start stalls (30 s bound)"
         await asyncio.wait_for(node.stop(), 1)
-        await asyncio.wait_for(start, 1)  # closing the connection fails the stalled send at once: the start waits
-        assert node.pending_count == 1
+        await asyncio.wait_for(start, 1)  # closing the connection fails the stalled send at once
+        assert node.pending_count == 0, "it may have left"
         await asyncio.wait_for(task, 1)
 
     play(scenario)
