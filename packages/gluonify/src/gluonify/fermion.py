@@ -15,7 +15,9 @@ each ``hello`` the node sends, in order, the queued results, the queued starts, 
 command fermion sends again for an entry (``taskId``) that runs here is answered by one heartbeat, one whose success is known here
 (waiting, or among the last successes sent) by that same result; a failed or unknown entry runs (a retry carries a new
 ``taskId`` since gluonify-fermion round 83; an older fermion kept the failed one, and a retry must run). Every send is
-bounded in time, and :meth:`FermionNode.stop` closes the connection first.
+bounded in time, and :meth:`FermionNode.stop` closes the connection first. A result of several WebSocket frames counts as
+delivered once the peer answered the ping that follows it and the connection outlived that by 10 s; refused three times, it is
+replaced by a failure of kind ``RESULT_NOT_DELIVERABLE`` (as the Rust SDK).
 
 Task entry (``taskId``, round 79, as Java's ``FermionClientEndpoint``): every ``result`` and ``progress`` repeats the
 ``taskId`` of its ``command``; a running task is known by its ``taskId`` when the command carries one (by ``correlationId`` and
@@ -32,9 +34,10 @@ import logging
 import os
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from datetime import UTC, datetime, time, timedelta
+from enum import Enum
 from typing import Any, ClassVar, Protocol
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -807,6 +810,37 @@ _REMEMBERED_BYTES = 4 << 20
 """Bound on the total UTF-8 size of the successful results remembered after they were sent, 4 MiB (Java
 ``ResultOutbox.REMEMBERED_BYTES``)."""
 
+_FRAGMENT_BYTES = 56 * 1024
+"""Longest payload of a WebSocket frame before compression, in UTF-8 bytes: a longer message leaves in several.
+
+Fermion's limit of 65,536 bytes applies to the frame as it travels. With ``permessage-deflate`` a payload that does not compress
+grows: by one eighth and a few bytes at most (zlib's ``deflateBound`` for the window and memory level ``websockets`` uses), which
+makes 64,852 bytes of these 57,344."""
+
+_NOT_DELIVERABLE = "RESULT_NOT_DELIVERABLE"
+"""``error_kind`` of the failure sent in the place of a result that could not be delivered (the Rust SDK's)."""
+
+_CLOSES = 3
+"""Closes by the peer on the same long result, after which it is taken for refused."""
+
+_LOSSES = 10
+"""Losses of any kind on the same long result with the same effect: a server that refuses by a reset is recognised too."""
+
+_LOSSES_APART = 3600.0
+"""Losses further apart than this, in seconds, do not add up."""
+
+_PROBATION = 10.0
+"""How long, in seconds, the connection must live after the answer to its ping for a long result to count as delivered."""
+
+_PROBATION_UNHEARD = 20.0
+"""The same while fermion has said nothing on the connection: it may take 10 s to judge a token."""
+
+_PATIENCE = 60.0
+"""How long, in seconds, a suspect gives way to the other long results; past it they wait until it was sent."""
+
+_UNREAD_TIMEOUT = 1.0
+"""Bound, in seconds, on reading what came before a connection ended (it is there already)."""
+
 _PROGRESS_TIMEOUT = 5.0
 """Upper bound, in seconds, of the send of a heartbeat or an event (the smaller of this and ``send_timeout``)."""
 
@@ -854,21 +888,104 @@ class FermionClientConfig:
     matrix: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
+class _Receipt:
+    """What is known of one send of a long result."""
+
+    started: bool = False
+    """Whether a frame of it left: only then can it be why the connection ends."""
+    answered_at: float | None = None
+    """When the peer answered the ping that follows its last frame (loop time)."""
+
+
+@dataclass(slots=True, eq=False)
 class _Queued:
-    """A result: the ids that identify its task, whether it succeeded, the frame to send and its UTF-8 size."""
+    """A result: the ids that identify its task, whether it succeeded, the frame to send and its UTF-8 size, and what happened to
+    its sends so far. Compared by identity."""
 
     task_id: str | None
     correlation_id: str
+    global_transaction_id: str | None
+    action: str
     step_id: str | None
     success: bool
     frame: str
     size: int
+    instead: bool = False
+    """Whether it is the small failure sent in the place of a result that could not be delivered."""
+    closes: int = 0
+    cuts: int = 0
+    last_loss: float | None = None
+    suspect: bool = False
+    """A connection ended on it once: it is sent alone."""
+    receipt: _Receipt | None = None
 
     @classmethod
-    def of(cls, result: Result) -> _Queued:
+    def of(cls, result: Result, instead: bool = False) -> _Queued:
         frame = to_json(result)
-        return cls(result.task_id, result.correlation_id, result.step_id, result.success, frame, len(frame.encode()))
+        return cls(
+            result.task_id,
+            result.correlation_id,
+            result.global_transaction_id,
+            result.action,
+            result.step_id,
+            result.success,
+            frame,
+            len(frame.encode()),
+            instead,
+        )
+
+    @property
+    def long(self) -> bool:
+        """Whether it takes several frames: only such a message is taken for one a server may refuse by its size."""
+        return self.size > _FRAGMENT_BYTES
+
+    @property
+    def answers(self) -> bool:
+        """Whether it answers a command sent again for its entry. A task's own failure does not: a retry must run."""
+        return (self.success or self.instead) and self.task_id is not None
+
+    def confirmed_at(self, probation: float) -> float | None:
+        """When it counts as delivered; ``None`` while its ping is not answered."""
+        answered = self.receipt.answered_at if self.receipt is not None else None
+        return None if answered is None else answered + probation
+
+    def lost(self, closed: bool, now: float) -> bool:
+        """Counts a connection that ended on it; true when it has had its last one."""
+        if self.last_loss is not None and now - self.last_loss > _LOSSES_APART:
+            self.closes = self.cuts = 0
+        self.last_loss = now
+        if closed:
+            self.closes += 1
+        else:
+            self.cuts += 1
+        return self.closes >= _CLOSES or self.closes + self.cuts >= _LOSSES
+
+    def undeliverable(self) -> _Queued:
+        """The small failure sent in the place of this result."""
+        error = f"the result could not be delivered: {self.size} bytes"
+        failure = Result(
+            self.correlation_id,
+            self.global_transaction_id,
+            self.action,
+            False,
+            error,
+            _NOT_DELIVERABLE,
+            {},
+            self.step_id,
+            self.task_id,
+        )
+        return _Queued.of(failure, instead=True)
+
+    def warn_unknown(self, why: str) -> None:
+        """Names a result that may be lost, never what it holds."""
+        log.warning(
+            "fermion-node=result-unknown correlationId=%s step=%s taskId=%s: %s; if fermion sends the task again, it runs again",
+            self.correlation_id,
+            self.step_id,
+            self.task_id,
+            why,
+        )
 
     def cancelled_by(self, cancel: Cancel) -> bool:
         """Whether ``cancel`` names this result's task, as a running task is found: by entry when both carry a ``task_id``, else
@@ -885,41 +1002,46 @@ class _Queued:
 
 
 class _ResultQueue:
-    """Results, oldest first, bounded in count and in bytes (UTF-8 size of the frames): past a bound the oldest is evicted and
-    handed to ``evicted``; an entry larger than the byte bound on its own is evicted at once. The twin of Java's ``ResultQueue``.
-    """
+    """Results, oldest first, bounded in count and in bytes (UTF-8 size of the frames) when :meth:`trim` is called."""
 
-    def __init__(self, evicted: Callable[[_Queued], None]) -> None:
+    def __init__(self, max_count: int, max_bytes: int) -> None:
         self._entries: deque[_Queued] = deque()
-        self._evicted = evicted
+        self._max_count = max_count
+        self._max_bytes = max_bytes
         self.bytes = 0
-        self.dropped = 0
-        """Number of entries evicted by a bound since the node was built."""
 
     def __len__(self) -> int:
         return len(self._entries)
 
-    def add(self, entry: _Queued, max_count: int, max_bytes: int) -> None:
-        """Adds ``entry``, then evicts the oldest entries until both bounds hold."""
-        if entry.size > max_bytes:
-            self._evict(entry)
-            return
+    def __iter__(self) -> Iterator[_Queued]:
+        return iter(tuple(self._entries))
+
+    def __contains__(self, entry: _Queued) -> bool:
+        return entry in self._entries
+
+    def push(self, entry: _Queued) -> None:
+        """Adds ``entry`` last, whatever the bounds."""
         self._entries.append(entry)
         self.bytes += entry.size
-        while len(self._entries) > max_count or self.bytes > max_bytes:
-            oldest = self._entries.popleft()
-            self.bytes -= oldest.size
-            self._evict(oldest)
 
-    def _evict(self, entry: _Queued) -> None:
-        self.dropped += 1
-        self._evicted(entry)
+    def push_first(self, entries: Sequence[_Queued]) -> None:
+        """Adds ``entries``, in their order, before the others."""
+        self._entries.extendleft(reversed(entries))
+        self.bytes += sum(e.size for e in entries)
 
-    def peek(self) -> _Queued | None:
-        return self._entries[0] if self._entries else None
+    def trim(self) -> list[_Queued]:
+        """Takes out what the bounds do not allow: the entries larger than the byte bound on their own, then the oldest ones."""
+        evicted = [e for e in self if e.size > self._max_bytes]
+        for entry in evicted:
+            self.remove(entry)
+        while len(self._entries) > self._max_count or self.bytes > self._max_bytes:
+            oldest = self._entries[0]
+            self.remove(oldest)
+            evicted.append(oldest)
+        return evicted
 
     def remove(self, entry: _Queued) -> bool:
-        """Removes ``entry`` once sent; false when a cancel removed it meanwhile."""
+        """Removes ``entry``; false when a cancel removed it meanwhile."""
         try:
             self._entries.remove(entry)
         except ValueError:
@@ -927,151 +1049,384 @@ class _ResultQueue:
         self.bytes -= entry.size
         return True
 
-    def cancel(self, cancel: Cancel) -> list[_Queued]:
-        """Removes and returns the entries of the task ``cancel`` names."""
-        removed = [e for e in self._entries if e.cancelled_by(cancel)]
-        for e in removed:
-            self._entries.remove(e)
-            self.bytes -= e.size
-        return removed
+    def take_all(self) -> list[_Queued]:
+        entries = list(self._entries)
+        self._entries.clear()
+        self.bytes = 0
+        return entries
+
+    def cancel(self, cancel: Cancel) -> int:
+        """Removes the entries of the task ``cancel`` names; returns their number."""
+        return sum(self.remove(e) for e in self if e.cancelled_by(cancel))
+
+    def answer(self, task_id: str) -> _Queued | None:
+        """The latest entry that answers a command sent again for ``task_id``."""
+        return next((e for e in reversed(self._entries) if e.answers and e.task_id == task_id), None)
 
 
-def _forget(index: dict[str, str], entry: _Queued) -> None:
-    if entry.task_id is not None and index.get(entry.task_id) == entry.frame:
-        del index[entry.task_id]
+class _Ending(Enum):
+    """What fermion's last frame on a connection, an ``error`` without ``correlationId``, says of that connection by its ``code``
+    (fermion of 2026-12-30 or later). :class:`Error` does not show the code."""
+
+    NEVER_SIGNED_IN = "SIGN_IN_REFUSED"
+    """Nothing sent on the connection was applied."""
+    SIGNED_IN = "CONNECTION_ENDED"
+    """What was sent on it may have been applied."""
+    UNKNOWN = ""
+    """No code (an older fermion) or another one: never read as a refused sign-in."""
+
+    @classmethod
+    def of(cls, raw: str | bytes) -> _Ending:
+        code = json.loads(raw).get("code")
+        known = {e.value: e for e in (cls.NEVER_SIGNED_IN, cls.SIGNED_IN)}
+        return known.get(code, cls.UNKNOWN) if isinstance(code, str) else cls.UNKNOWN
 
 
-def _index(index: dict[str, str], entry: _Queued) -> None:
-    if entry.task_id is not None and entry.success:
-        index[entry.task_id] = entry.frame
+async def _send_result(ws: Any, entry: _Queued, receipt: _Receipt) -> None:
+    """Sends a result; a long one is followed by a ping, whose answer is noted in ``receipt``, also after the caller gave up.
+    On the connection of a connector that cannot ask, a long result sent is taken for answered."""
+    ask = getattr(ws, "send_asking", None) if entry.long else None
+    if ask is not None:
+        await ask(entry.frame, receipt)
+        return
+    receipt.started = True
+    await ws.send(entry.frame)
+    receipt.answered_at = _now()
+
+
+def _now() -> float:
+    return asyncio.get_running_loop().time()
 
 
 class _ResultOutbox:
-    """Where the task results go out: on the connection held now, after any result still waiting; without a connection (or when
-    the send fails) into a queue bounded by ``max_count`` and ``max_bytes``, replayed after the next ``hello``. The successful
-    results sent are remembered (:data:`_REMEMBERED_COUNT` results, :data:`_REMEMBERED_BYTES` bytes, oldest forgotten first), so
-    that a command fermion sends again for an entry whose success it has not received is answered with that result instead of
-    running the task again. A failed result is never used as an answer: a retry must run (since gluonify-fermion round 83 it
-    carries a new ``task_id``; an older fermion retried a failure under the same one). The twin of Java's ``ResultOutbox``: sends
-    and replays hold the outbox's lock; lookups and cancels, which do not wait, do not need it."""
+    """The task results on their way to fermion, as the Rust SDK's ``Outbox``: a result leaves on the connection held now; without
+    one, or when its send fails, it waits in a queue bounded by ``max_count`` and ``max_bytes``, sent after the next ``hello``:
+    those of one frame first, then oldest first. The successes sent are remembered (:data:`_REMEMBERED_COUNT` results,
+    :data:`_REMEMBERED_BYTES` bytes, oldest forgotten first) to answer a command fermion sends again for an entry whose success it
+    has not received. A task's failure is never an answer: a retry must run (since gluonify-fermion round 83 it carries a new
+    ``task_id``; an older fermion retried a failure under the same one).
+
+    A server may refuse a message by its size, which it says only by closing the connection, even after it answered the ping that
+    follows the message. A long result (several frames) is therefore *unconfirmed* until that answer and for
+    :data:`_PROBATION` after it: a connection that ends meanwhile gives it back to the queue, with one more loss. It is then a
+    *suspect*, sent after everything else and alone, so that the next loss is its own and the node serves in between; past
+    :data:`_CLOSES` closes by the peer or :data:`_LOSSES` losses, a small failure :data:`_NOT_DELIVERABLE` takes its
+    place. A result of one frame is never given up.
+
+    Nothing answers ``auth`` when it is accepted: the results of one frame sent before fermion says anything are kept (*early*),
+    and wait again when it ends the connection by an ``error``, see :class:`_Ending`.
+
+    Sends hold the outbox's lock; what does not wait (lookups, cancels, :meth:`accept`) does not need it."""
 
     def __init__(
         self, current: Callable[[], Any], closing: Callable[[], bool], max_count: int, max_bytes: int, send_timeout: float
     ) -> None:
         self._current = current
         self._closing = closing
-        self._max_count = max_count
-        self._max_bytes = max_bytes
         self._timeout = send_timeout
         self._lock = asyncio.Lock()
-        self._waiting_successes: dict[str, str] = {}
-        self._sent_successes: dict[str, str] = {}
-        self._waiting = _ResultQueue(self._on_dropped)
-        self._sent = _ResultQueue(lambda e: _forget(self._sent_successes, e))
+        self._changed = asyncio.Event()
+        self._waiting = _ResultQueue(max_count, max_bytes)
+        self._unconfirmed = _ResultQueue(max_count, max_bytes)
+        self._early = _ResultQueue(_REMEMBERED_COUNT, _REMEMBERED_BYTES)
+        self._sent = _ResultQueue(_REMEMBERED_COUNT, _REMEMBERED_BYTES)
+        self._accepted = False
+        self._other_long_at: float | None = None
+        self._held_since: float | None = None
+        self.dropped = 0
+        """Number of results evicted by a bound since the node was built."""
 
     @property
     def waiting(self) -> int:
-        return len(self._waiting)
+        """Number of results to send, those whose last send did not end included."""
+        return len(self._waiting) + sum(self._unfinished(e) for e in self._unconfirmed)
 
     @property
-    def dropped(self) -> int:
-        return self._waiting.dropped
+    def unconfirmed(self) -> int:
+        """Number of long results sent that do not count as delivered yet."""
+        self._settle()
+        return sum(not self._unfinished(e) for e in self._unconfirmed)
 
-    def _on_dropped(self, entry: _Queued) -> None:
-        _forget(self._waiting_successes, entry)
-        log.warning(
-            "fermion-node=result-dropped correlationId=%s step=%s taskId=%s dropped=%d:"
-            " fermion sends the task again, which runs again",
-            entry.correlation_id,
-            entry.step_id,
-            entry.task_id,
-            self._waiting.dropped,
-        )
+    @staticmethod
+    def _unfinished(entry: _Queued) -> bool:
+        return entry.receipt is None or entry.receipt.answered_at is None
 
     async def send(self, result: Result) -> None:
-        """Sends ``result`` on the connection held now, after the results still waiting; when that is not possible it waits for
-        the next connection, or is dropped with a warning once the node stops."""
+        """Sends ``result`` on the connection held now, after the results still waiting; when that is not possible it waits, or is
+        dropped with a warning once the node stops."""
         entry = _Queued.of(result)
         async with self._lock:
+            self._waiting.push(entry)
             ws = self._current()
             if ws is not None:
                 try:
-                    await self._replay(ws)
-                    async with asyncio.timeout(self._timeout):
-                        await ws.send(entry.frame)
-                    self._remember(entry)
-                    return
+                    await self._send_waiting(ws)
                 except Exception as e:
                     log.warning(
                         "fermion-node=result correlationId=%s taskId=%s error=%s", result.correlation_id, result.task_id, e
                     )
-            if self._closing():
+            if self._closing() and self._withdraw(entry):
                 log.warning(
                     "fermion-node=shutdown correlationId=%s taskId=%s result not delivered", result.correlation_id, result.task_id
                 )
-                return
-            _index(self._waiting_successes, entry)
-            self._waiting.add(entry, self._max_count, self._max_bytes)
-            log.info(
-                "fermion-node=result-queued correlationId=%s taskId=%s queued=%d",
-                result.correlation_id,
-                result.task_id,
-                self.waiting,
+            if entry in self._waiting:
+                self._trim()
+                log.info(
+                    "fermion-node=result-queued correlationId=%s taskId=%s queued=%d",
+                    result.correlation_id,
+                    result.task_id,
+                    self.waiting,
+                )
+        self._changed.set()
+
+    def _withdraw(self, entry: _Queued) -> bool:
+        """Takes ``entry`` out when its send did not end."""
+        return self._waiting.remove(entry) or (self._unfinished(entry) and self._unconfirmed.remove(entry))
+
+    def _trim(self) -> None:
+        for lost in self._waiting.trim():
+            self.dropped += 1
+            log.warning(
+                "fermion-node=result-dropped correlationId=%s step=%s taskId=%s dropped=%d:"
+                " fermion sends the task again, which runs again",
+                lost.correlation_id,
+                lost.step_id,
+                lost.task_id,
+                self.dropped,
             )
 
-    def _remember(self, entry: _Queued) -> None:
-        if entry.success and entry.task_id is not None:
-            _index(self._sent_successes, entry)
-            self._sent.add(entry, _REMEMBERED_COUNT, _REMEMBERED_BYTES)
-
     async def replay(self, ws: Any) -> None:
-        """Sends the results waiting, oldest first, each leaving the queue once sent; a failure raises, the rest still waits."""
+        """Sends the results waiting but the suspects, each leaving the queue once sent; a failure raises, the rest waits."""
         async with self._lock:
+            count = len(self._waiting)
             await self._replay(ws)
+            if count > len(self._waiting):
+                log.info("fermion-node=results-replayed count=%d", count - len(self._waiting))
+
+    async def replay_suspects(self, ws: Any) -> None:
+        """Sends the oldest suspect when no other long result is unconfirmed; the next ones follow, see :meth:`follow`."""
+        async with self._lock:
+            await self._replay_suspects(ws)
+
+    async def _send_waiting(self, ws: Any) -> None:
+        await self._replay(ws)
+        await self._replay_suspects(ws)
 
     async def _replay(self, ws: Any) -> None:
-        count = self.waiting
-        while (head := self._waiting.peek()) is not None:
+        while (entry := self._next()) is not None:
+            await self._send(ws, entry)
+
+    def _next(self) -> _Queued | None:
+        """The next result that may leave. A short one always does; a long one not beside a suspect, which would make the next
+        loss doubtful, nor for ever before one."""
+        self._settle()
+        short = next((e for e in self._waiting if not e.long), None)
+        if short is not None:
+            return short
+        overdue = self._held_since is not None and self._held_since + _PATIENCE <= _now() and self._suspect() is not None
+        if overdue or any(e.suspect for e in self._unconfirmed):
+            return None
+        return next((e for e in self._waiting if not e.suspect), None)
+
+    async def _replay_suspects(self, ws: Any) -> None:
+        self._settle()
+        suspect = self._suspect()
+        if suspect is not None and len(self._unconfirmed):
+            self._held_since = self._held_since or _now()
+            return
+        self._held_since = None
+        if suspect is not None:
+            await self._send(ws, suspect)
+
+    def _suspect(self) -> _Queued | None:
+        return next((e for e in self._waiting if e.suspect), None)
+
+    async def _send(self, ws: Any, entry: _Queued) -> None:
+        """Sends one result, which stays in the queue meanwhile. A long one whose send began and failed is unconfirmed: it may
+        still arrive (the rest of it leaves after a timeout), or :meth:`ended` judges it."""
+        receipt = entry.receipt = _Receipt()
+        ended = False
+        try:
             async with asyncio.timeout(self._timeout):
-                await ws.send(head.frame)
-            if self._waiting.remove(head):
-                _forget(self._waiting_successes, head)
-                self._remember(head)
-        if count:
-            log.info("fermion-node=results-replayed count=%d", count)
+                await _send_result(ws, entry, receipt)
+            ended = True
+        finally:  # a cancellation too: the end of the connection cancels the send of a result held back
+            if not ended and entry.long and receipt.started and self._waiting.remove(entry):
+                self._unconfirmed.push(entry)
+        if not self._waiting.remove(entry):
+            return  # cancelled meanwhile
+        if entry.long:
+            self._unconfirmed.push(entry)
+            if len(self._unconfirmed) > 1:
+                for delivered in self._unconfirmed.trim():
+                    self._remember(delivered)  # too many to keep: taken for delivered
+        elif self._accepted:
+            self._remember(entry)
+        else:
+            self._keep_early(entry)
+
+    def _keep_early(self, entry: _Queued) -> None:
+        self._early.push(entry)
+        for delivered in self._early.trim():
+            if not delivered.answers:
+                delivered.warn_unknown("too many were sent before fermion said anything")
+            self._remember(delivered)
+
+    def _probation(self) -> float:
+        return _PROBATION if self._accepted else _PROBATION_UNHEARD
+
+    def _settle(self) -> None:
+        """Takes the long results whose probation is over for delivered."""
+        now, probation = _now(), self._probation()
+        for entry in self._unconfirmed:
+            confirmed = entry.confirmed_at(probation)
+            if confirmed is not None and confirmed <= now:
+                self._unconfirmed.remove(entry)
+                self._remember(entry)
+
+    def _remember(self, entry: _Queued) -> None:
+        """Remembers a result that answers a command sent again; its losses are forgotten, the connection outlived it."""
+        if entry.answers:
+            entry.closes = entry.cuts = 0
+            entry.suspect, entry.last_loss, entry.receipt = False, None, None
+            self._sent.push(entry)
+            self._sent.trim()
+
+    async def follow(self, ws: Any) -> None:
+        """Sends, for as long as the connection lives, the results held back and those whose send failed on it."""
+        while True:
+            self._changed.clear()
+            delay = self._delay()
+            if delay is None or delay > 0:
+                await _wait(self._changed, delay)
+                continue
+            try:
+                async with self._lock:
+                    await self._send_waiting(ws)
+            except Exception as e:
+                log.debug("fermion-node=result follow error=%s", e)
+                await asyncio.sleep(_PROBATION)
+
+    def _delay(self) -> float | None:
+        """In how long results held back may be sent, or are to be looked at again; ``None`` when there is none."""
+        self._settle()
+        if not len(self._waiting):
+            return None
+        if not len(self._unconfirmed):
+            return 0
+        now, probation = _now(), self._probation()
+        return max((e.confirmed_at(probation) or now + _PROBATION) for e in self._unconfirmed) - now
+
+    def accept(self) -> None:
+        """Fermion spoke on this connection: it did not refuse it, what was sent on it is delivered."""
+        self._accepted = True
+        for delivered in self._early.take_all():
+            self._remember(delivered)
+
+    def other_long_sent(self) -> None:
+        """A long event or start was sent, or its send failed: a close soon after may be its own."""
+        self._other_long_at = _now()
+
+    async def ended(self, ending: _Ending | None, closed: bool) -> None:
+        """The connection has ended, by an ``error`` of fermion (``ending``), closed by the peer (``closed``) or cut."""
+        async with self._lock:  # a send that was under way has failed
+            if self._closing():
+                return
+            if ending is _Ending.NEVER_SIGNED_IN or (ending is _Ending.UNKNOWN and not self._accepted):
+                # nothing is known against the results: they wait again as they were
+                self._again([*self._unconfirmed.take_all(), *self._early.take_all()])
+            elif ending is not None:
+                # it may have taken what was sent; it drops a second result by its taskId only
+                again = [e for e in self._early if e.task_id is not None]
+                for entry in again:
+                    self._early.remove(entry)
+                self._judge(False)
+                self._again(again)
+            else:
+                self._judge(closed)
+            self._accepted, self._other_long_at, self._held_since = False, None, None
+            self._trim()
+
+    def _again(self, entries: Sequence[_Queued]) -> None:
+        for entry in entries:
+            entry.receipt = None
+        self._waiting.push_first(entries)
+
+    def _judge(self, closed: bool) -> None:
+        """The unconfirmed results wait again. One alone has one more loss, and is given up at the last one allowed; of several
+        none is accused, and each is then sent alone. A close soon after another long message counts as a cut: it may be that
+        one's."""
+        self._settle()
+        for entry in self._early:
+            if not entry.answers:
+                entry.warn_unknown("the connection ended before fermion said anything")
+        self.accept()  # no refusal came
+        now = _now()
+        refused = closed and (self._other_long_at is None or self._other_long_at + _PROBATION <= now)
+        entries = self._unconfirmed.take_all()
+        for entry in entries:
+            entry.suspect = True
+        if len(entries) == 1 and entries[0].lost(refused, now):
+            entries = [self._give_up(entries[0])]
+        self._again(entries)
+
+    @staticmethod
+    def _give_up(entry: _Queued) -> _Queued:
+        log.warning(
+            "fermion-node=result-not-deliverable correlationId=%s step=%s taskId=%s bytes=%d closed=%d cut=%d:"
+            " a failure replaces it",
+            entry.correlation_id,
+            entry.step_id,
+            entry.task_id,
+            entry.size,
+            entry.closes,
+            entry.cuts,
+        )
+        return entry.undeliverable()
 
     def success_of(self, task_id: str | None) -> str | None:
-        """The successful result of an entry known here, waiting or sent: the answer to a command fermion sends again for it."""
-        if task_id is None:
-            return None
-        return self._waiting_successes.get(task_id) or self._sent_successes.get(task_id)
+        """The answer known here to a command fermion sends again for an entry: its successful result, or the failure sent in the
+        place of one that could not be delivered."""
+        entry = self._answer(task_id) if task_id is not None else None
+        return None if entry is None else entry.frame
+
+    def _answer(self, task_id: str) -> _Queued | None:
+        queues = (self._waiting, self._unconfirmed, self._early, self._sent)
+        return next((e for e in (queue.answer(task_id) for queue in queues) if e is not None), None)
 
     async def answer(self, task_id: str) -> None:
-        """Answers a command sent again for an entry whose success is known here: the waiting results go out (that one among
-        them), or the remembered result is sent again. A failure is only logged: fermion sends the command again."""
+        """Answers a command sent again for an entry whose success is known here: a waiting result goes out with the others, a
+        remembered one is sent again, one just sent is on its way. A failure is only logged: the result waits."""
         async with self._lock:
             ws = self._current()
-            if ws is None:
+            entry = self._answer(task_id)
+            if ws is None or entry is None:
                 return
+            if self._sent.remove(entry):
+                self._waiting.push(entry)
             try:
-                if task_id in self._waiting_successes:
-                    await self._replay(ws)
-                    return
-                frame = self._sent_successes.get(task_id)
-                if frame is not None:
-                    async with asyncio.timeout(self._timeout):
-                        await ws.send(frame)
+                await self._send_waiting(ws)
             except Exception as e:
                 log.debug("fermion-node=result taskId=%s answer not sent error=%s", task_id, e)
+            self._trim()
+        self._changed.set()
 
     def cancel(self, cancel: Cancel) -> int:
-        """Drops the results, waiting or remembered, of the task ``cancel`` names; returns the number of waiting ones dropped."""
-        for e in self._sent.cancel(cancel):
-            _forget(self._sent_successes, e)
-        removed = self._waiting.cancel(cancel)
-        for e in removed:
-            _forget(self._waiting_successes, e)
-        return len(removed)
+        """Drops the results, sent or not, of the task ``cancel`` names; returns the number of those not sent."""
+        before = self.waiting
+        for queue in (self._waiting, self._unconfirmed, self._early, self._sent):
+            queue.cancel(cancel)
+        self._changed.set()
+        return before - self.waiting
+
+
+async def _wait(event: asyncio.Event, delay: float | None) -> None:
+    """Waits for ``event``, at most ``delay`` seconds."""
+    try:
+        async with asyncio.timeout(delay):
+            await event.wait()
+    except TimeoutError:
+        return
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -1134,6 +1489,7 @@ class FermionNode:
         self._results = _ResultOutbox(
             lambda: self._ws, self._stop.is_set, settings.result_queue_size, settings.result_queue_bytes, settings.send_timeout
         )
+        self._ending: _Ending | None = None
         self._on_done: Callable[[str, dict[str, Any]], Any] | None = None
         self._on_error: Callable[[str | None, str | None], Any] | None = None
         self.sessions = 0
@@ -1151,7 +1507,8 @@ class FermionNode:
 
     @property
     def queued_result_count(self) -> int:
-        """The task results waiting for a connection (tasks that ended while the node was disconnected)."""
+        """The task results to send: those of the tasks that ended while the node was disconnected, those whose send failed or was
+        given up, and those held back behind a long result. A long result sent and not confirmed yet is not counted."""
         return self._results.waiting
 
     @property
@@ -1196,14 +1553,27 @@ class FermionNode:
             ws = self._ws
             if ws is not None and not self._pending:
                 try:
-                    async with asyncio.timeout(self._send_timeout):
-                        await ws.send(to_json(start))
+                    await self._send_start(ws, start)
                     return
                 except Exception as e:
                     log.warning("fermion-node=send correlationId=%s error=%s, queued", correlation_id, e)
             if len(self._pending) >= self._queue_size:
                 raise FermionQueueFullError(f"fermion is unreachable and {self._queue_size} start frames already wait")
             self._pending.append(start)
+
+    async def _send_start(self, ws: Any, start: Start) -> None:
+        """Sends a start, bounded. Unlike a result it is not confirmed: fermion does not recognise one it already received, and a
+        start sent twice could run its workflow twice."""
+        await self._send_noting(ws, to_json(start), self._send_timeout)
+
+    async def _send_noting(self, ws: Any, frame: str, bound: float) -> None:
+        """Sends a frame that is not a result; a long one is noted: a close that follows may be its own."""
+        try:
+            async with asyncio.timeout(bound):
+                await ws.send(frame)
+        finally:
+            if len(frame.encode()) > _FRAGMENT_BYTES:
+                self._results.other_long_sent()
 
     async def stop(self) -> None:
         """Ends :meth:`run`: closes the connection first (a long message being sent has 4 s to leave; a send stalled on the
@@ -1223,10 +1593,14 @@ class FermionNode:
             log.warning("fermion-node=shutdown node=%s pending=%d not submitted", node, len(self._pending))
         if self._results.waiting:
             log.warning("fermion-node=shutdown node=%s results=%d not delivered", node, self._results.waiting)
+        if self._results.unconfirmed:
+            log.warning("fermion-node=shutdown node=%s results=%d sent, not confirmed", node, self._results.unconfirmed)
 
     async def run(self) -> None:
         """Connects, serves, reconnects every ``reconnect_interval`` seconds, until :meth:`stop`."""
         while not self._stop.is_set():
+            ws = None
+            self._ending = None
             try:
                 async with self._connect(self.url) as ws:
                     await self._session(ws)
@@ -1236,15 +1610,18 @@ class FermionNode:
                 self._ws = None
             if self._stop.is_set():
                 break
+            if ws is not None:
+                await self._read_last_word(ws)
+                await self._results.ended(self._ending, bool(getattr(ws, "closed_by_peer", False)))
             try:
                 await asyncio.wait_for(self._stop.wait(), self._reconnect)
             except TimeoutError:
                 continue
 
     async def _session(self, ws: Any) -> None:
-        """``auth`` and ``hello``, then, in this order, the results that waited, the queued starts and one heartbeat per task
-        still running (so that fermion keeps those tasks here); every send bounded, a failure ends the session and leaves the rest
-        queued."""
+        """``auth`` and ``hello``, then, in this order, the results that waited, the queued starts, one heartbeat per task still
+        running (so that fermion keeps those tasks here) and a result on which a connection was already lost; every send bounded,
+        a failure ends the session and leaves the rest queued. Then fermion's frames, until the connection ends."""
         token = self._token()
         if not token:
             raise RuntimeError("no fermion token")
@@ -1258,24 +1635,58 @@ class FermionNode:
             log.info("fermion-node=connected url=%s", self.url)
             await self._results.replay(ws)
             while self._pending:
-                async with asyncio.timeout(self._send_timeout):
-                    await ws.send(to_json(self._pending[0]))
+                await self._send_start(ws, self._pending[0])
                 self._pending.pop(0)
             # the frames are written before the first send: a task that ends during one leaves the running set meanwhile
             beats = [to_json(Progress.of(running.context.command)) for running in self._running.values()]
             for beat in beats:
                 async with asyncio.timeout(self._send_timeout):
                     await ws.send(beat)
-        async for raw in ws:
-            await self._receive(raw, ws)
+            await self._results.replay_suspects(ws)
+        follow = asyncio.create_task(self._results.follow(ws))
+        try:
+            async for raw in ws:
+                await self._receive(raw, ws)
+                if self._ending is not None:
+                    return  # an older fermion, or a refused start, may leave the connection open: the node closes it
+        finally:
+            follow.cancel()
 
-    async def _receive(self, raw: str | bytes, ws: Any) -> None:
+    async def _read_last_word(self, ws: Any) -> None:
+        """Looks, in the frames that came before the connection ended and were not read (a send failed first), for whether fermion
+        spoke and why it ended the connection. The commands among them are left: fermion sends them again."""
+        if self._ending is not None:
+            return
+        try:
+            async with asyncio.timeout(_UNREAD_TIMEOUT):
+                async for raw in ws:
+                    await self._heed(raw)
+                    if self._ending is not None:
+                        return
+        except Exception as e:
+            log.debug("fermion-node=unread error=%s", e)
+
+    async def _heed(self, raw: str | bytes) -> FermionMsg | None:
+        """Reads a frame, and what it says of the connection; ``None`` for one not understood and for the ``error`` without
+        ``correlationId`` that ends the connection."""
         try:
             msg = from_json(raw)
         except FermionProtocolError as e:
             log.warning("fermion-node=frame error=%s", e)
-            return
+            return None
+        if isinstance(msg, Error) and not msg.correlation_id:
+            self._ending = _Ending.of(raw)
+            log.warning("fermion-node=ended by=fermion signedIn=%s message=%s", self._ending.name, msg.message)
+            await _call(self._on_error, msg.correlation_id, msg.message)
+            return None
+        self._results.accept()
+        return msg
+
+    async def _receive(self, raw: str | bytes, ws: Any) -> None:
+        msg = await self._heed(raw)
         match msg:
+            case None:
+                return
             case Command():
                 task = asyncio.create_task(self._execute(msg))
                 self._tasks.add(task)
@@ -1292,7 +1703,7 @@ class FermionNode:
     async def _deliver(self, result: Result) -> None:
         """Sends a task's result on the connection held now, never on the one the command came by (closed when fermion restarted
         while the task ran), after any result still waiting; without a connection, or when the send fails, it waits in the bounded
-        result queue, sent after the next ``auth`` and ``hello``."""
+        result queue, see :class:`_ResultOutbox`."""
         await self._results.send(result)
 
     async def _send_progress(self, msg: FermionMsg) -> bool:
@@ -1302,8 +1713,7 @@ class FermionNode:
         if ws is None:
             return False
         try:
-            async with asyncio.timeout(self._progress_timeout):
-                await ws.send(to_json(msg))
+            await self._send_noting(ws, to_json(msg), self._progress_timeout)
             return True
         except Exception as e:
             log.debug("fermion-node=progress error=%s", e)

@@ -7,24 +7,20 @@ needs ``websockets`` (extra ``gluonify[fermion]``) and is imported only when a c
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Coroutine, Iterator
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection
+from websockets.protocol import State
 
-FRAGMENT_BYTES = 56 * 1024
-"""Longest payload of a frame before compression, in UTF-8 bytes.
-
-The limit of 65,536 bytes applies to the frame as it travels. With ``permessage-deflate`` a payload that does not compress grows:
-by one eighth and a few bytes at most (zlib's ``deflateBound`` for the window and memory level ``websockets`` uses), which makes
-64,852 bytes of these 57,344."""
+from .fermion import _FRAGMENT_BYTES, _Receipt
 
 
 def fragments(data: bytes) -> Iterator[bytes]:
-    """``data`` (UTF-8) in pieces of at most :data:`FRAGMENT_BYTES`, none ending inside a character."""
+    """``data`` (UTF-8) in pieces of at most :data:`_FRAGMENT_BYTES`, none ending inside a character."""
     start = 0
     while start < len(data):
-        end = min(start + FRAGMENT_BYTES, len(data))
+        end = min(start + _FRAGMENT_BYTES, len(data))
         while end < len(data) and data[end] & 0xC0 == 0x80:  # a continuation byte: its character starts before
             end -= 1
         yield data[start:end]
@@ -32,7 +28,7 @@ def fragments(data: bytes) -> Iterator[bytes]:
 
 
 class FramedConnection(ClientConnection):
-    """A client connection whose :meth:`send` cuts a text of more than :data:`FRAGMENT_BYTES` into frames (the fragmentation of
+    """A client connection whose :meth:`send` cuts a text of more than :data:`_FRAGMENT_BYTES` into frames (the fragmentation of
     ``websockets``); a shorter one leaves as the library sends it, in one frame.
 
     A caller may give up on a long message (a send timeout) without breaking the connection: the frames that remain still go out,
@@ -45,11 +41,40 @@ class FramedConnection(ClientConnection):
 
     async def send(self, message: Any, text: bool | None = None) -> None:
         data = message.encode() if isinstance(message, str) else b""
-        if len(data) <= FRAGMENT_BYTES:
+        if len(data) <= _FRAGMENT_BYTES:
             await super().send(message, text=text)
             return
-        await self._turn.acquire()  # given up here, nothing has been sent; released once the last frame is out
-        sending = self._sending = asyncio.create_task(super().send(fragments(data), text=text is not False))
+        await self._send_whole(super().send(fragments(data), text=text is not False))
+
+    async def send_asking(self, message: str, receipt: _Receipt) -> None:
+        """Sends a long text, then a ping, and notes in ``receipt`` that it started and when the peer answered: that answer comes
+        after the peer read the whole message. Both are noted also when the caller has given up."""
+        await self._send_whole(self._ask(message.encode(), receipt))
+
+    async def _ask(self, data: bytes, receipt: _Receipt) -> None:
+        receipt.started = self.state is State.OPEN
+        await super().send(fragments(data), text=True)
+
+        def answered(pong: asyncio.Future[float]) -> None:
+            if not pong.cancelled() and pong.exception() is None:
+                receipt.answered_at = self.loop.time()
+
+        asyncio.ensure_future(await self.ping()).add_done_callback(answered)
+
+    @property
+    def closed_by_peer(self) -> bool:
+        """Whether the peer closed the connection itself, rather than the node or a broken link: a server that refuses a message
+        says it that way."""
+        return self.protocol.close_rcvd is not None and self.protocol.close_rcvd_then_sent is not False
+
+    async def _send_whole(self, message: Coroutine[Any, Any, None]) -> None:
+        """Sends a long message when its turn comes, to its end even when the caller gives up."""
+        try:
+            await self._turn.acquire()  # given up here, nothing has been sent; released once the last frame is out
+        except BaseException:
+            message.close()
+            raise
+        sending = self._sending = asyncio.create_task(message)
         sending.add_done_callback(self._sent)
         await asyncio.wait({sending})  # unlike awaiting the task, a cancelled wait leaves it running
         sending.result()

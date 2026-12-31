@@ -1152,7 +1152,7 @@ def test_the_waiting_results_are_bounded_in_count_and_bytes_and_the_oldest_is_dr
 
 def test_the_result_queue_defaults_follow_the_java_client() -> None:
     node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
-    assert (node._results._max_count, node._results._max_bytes) == (100, 16 * 1024 * 1024)
+    assert (node._results._waiting._max_count, node._results._waiting._max_bytes) == (100, 16 * 1024 * 1024)
     assert (node._send_timeout, node._progress_timeout) == (30.0, 5.0)
     assert (
         FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t", config=FermionClientConfig(send_timeout=2))._progress_timeout
@@ -1175,11 +1175,17 @@ def test_the_successes_sent_are_remembered_bounded_and_a_cancel_forgets_them() -
         link = Link()
         node._ws = link
         outbox = node._results
+        outbox.accept()  # fermion spoke: what is sent now is delivered
         for n in range(fermion._REMEMBERED_COUNT + 1):
             await node._deliver(Result.ok(entry("c", str(n), f"t-{n}")))
         assert outbox.success_of("t-0") is None, "the oldest success is forgotten past the count"
         assert outbox.success_of("t-1") == to_json(link.sent[1])
         await node._deliver(Result.ok(entry("c", "big", "t-big"), {"x": "y" * fermion._REMEMBERED_BYTES}))
+        big = next(iter(outbox._unconfirmed)).receipt
+        assert big is not None
+        assert big.answered_at is not None
+        big.answered_at -= fermion._PROBATION
+        assert outbox.unconfirmed == 0
         assert outbox.success_of("t-big") is None, "sent, but larger than the memory: not remembered"
         assert link.sent[-1].task_id == "t-big"
         await node._deliver(Result.failure(entry("c", "f", "t-f"), "no"))
