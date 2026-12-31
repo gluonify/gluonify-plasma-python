@@ -38,6 +38,7 @@ class FramedConnection(ClientConnection):
         super().__init__(*args, **kwargs)
         self._turn = asyncio.Lock()
         self._sending: asyncio.Task[None] | None = None
+        self._asking: set[asyncio.Task[None]] = set()
 
     async def send(self, message: Any, text: bool | None = None) -> None:
         data = message.encode() if isinstance(message, str) else b""
@@ -52,14 +53,34 @@ class FramedConnection(ClientConnection):
         await self._send_whole(self._ask(message.encode(), receipt))
 
     async def _ask(self, data: bytes, receipt: _Receipt) -> None:
-        receipt.started = self.state is State.OPEN
+        receipt.started = self.is_open
         await super().send(fragments(data), text=True)
+        receipt.sent = True
+        await self._note_answer(receipt)
 
+    def ask(self, receipt: _Receipt) -> None:
+        """Asks, behind a short message whose send was given up, whether the peer still reads: the message was written, so its
+        answer comes after it. Returns at once."""
+        asking = asyncio.create_task(self._note_answer(receipt))
+        self._asking.add(asking)
+        asking.add_done_callback(self._asked)
+
+    def _asked(self, asking: asyncio.Task[None]) -> None:
+        self._asking.discard(asking)
+        if not asking.cancelled():
+            asking.exception()  # the connection ended first: the receipt stays without an answer
+
+    async def _note_answer(self, receipt: _Receipt) -> None:
         def answered(pong: asyncio.Future[float]) -> None:
             if not pong.cancelled() and pong.exception() is None:
                 receipt.answered_at = self.loop.time()
 
         asyncio.ensure_future(await self.ping()).add_done_callback(answered)
+
+    @property
+    def is_open(self) -> bool:
+        """Whether a message can still leave."""
+        return self.state is State.OPEN
 
     @property
     def closed_by_peer(self) -> bool:

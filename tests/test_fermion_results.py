@@ -694,3 +694,92 @@ def test_a_stop_counts_the_results_sent_to_a_fermion_that_said_nothing(caplog: p
     with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
         play(scenario)
     assert "fermion-node=shutdown node=a-0 results=1 sent, not confirmed" in [r.getMessage() for r in caplog.records]
+
+
+# ----- a send that stalls -----
+
+
+def test_a_short_result_whose_send_stalled_is_written_once_on_its_connection() -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        config = FermionClientConfig(send_timeout=0.1)
+        async with server.listening() as url, running(url, Answers(), config=config) as node:
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            await node._deliver(result("filler", noise(8_000_000)))  # what the network cannot take
+            peer.transport.resume_reading()
+            await until(lambda: bool(server.of(Result)), "the filler")
+            peer.transport.pause_reading()
+            count = 0
+            while node.queued_result_count == 0:  # until the buffers are full
+                count += 1
+                await node._deliver(result(f"n{count}", noise(50_000)))
+            await asyncio.sleep(8 * PROBATION)
+            peer.transport.resume_reading()
+            await until(lambda: node.queued_result_count == 0, "the answer of the peer")
+            await node._deliver(result("last"))
+            await until(lambda: server.of(Result)[-1].task_id == "last", "the last result")
+            assert [r.task_id for r in server.of(Result)] == ["filler", *(f"n{n + 1}" for n in range(count)), "last"]
+            assert node.sessions == 1
+
+    play(scenario)
+
+
+def test_a_short_result_whose_send_stalled_waits_for_the_next_connection_when_nobody_answers() -> None:
+    async def scenario() -> None:
+        tries: list[Any] = []
+
+        def stalls(frame: Any) -> bool:
+            if isinstance(frame, Result):
+                tries.append(frame)
+            return isinstance(frame, Result)
+
+        first, second = Peer(stalls=stalls), Peer()
+        async with serving(first, second, config=FermionClientConfig(send_timeout=0.05)) as node:
+            await node._deliver(result("t-1"))
+            assert node.queued_result_count == 1
+            await asyncio.sleep(3 * PROBATION)
+            assert len(tries) == 1, "one copy on a connection"
+            first.end("close")
+            await until(lambda: second.names == ["t-1"], "the next connection")
+            assert node.queued_result_count == 0
+
+    play(scenario)
+
+
+@pytest.mark.parametrize("text", ["", LONG], ids=["short", "long"])
+def test_a_result_that_did_not_get_its_turn_behind_a_long_one_leaves_on_the_same_connection(text: str) -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url, running(url, Answers(), config=FermionClientConfig(send_timeout=0.1)) as node:
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            await node._deliver(result("first", noise(8_000_000)))
+            await node._deliver(result("second", text))
+            assert node.queued_result_count == 2
+            peer.transport.resume_reading()
+            await until(lambda: len(server.of(Result)) == 2, "both")
+            await asyncio.sleep(2 * PROBATION)
+            assert [r.task_id for r in server.of(Result)] == ["first", "second"]
+            assert (node.sessions, node.queued_result_count) == (1, 0)
+
+    play(scenario)
+
+
+def test_a_stop_does_not_say_of_a_long_result_just_sent_that_it_was_not_delivered(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url, running(url, Answers()) as node:
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            sending = asyncio.create_task(node._deliver(result("t-1", noise(8_000_000))))
+            await until(lambda: node._ws._sending is not None, "the first frames")
+            asyncio.get_running_loop().call_later(0.2, peer.transport.resume_reading)
+            await node.stop()
+            await sending
+            await until(lambda: len(server.of(Result)) == 1, "the result")
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert "not delivered" not in caplog.text
+    assert "results=1 sent, not confirmed" in caplog.text

@@ -890,10 +890,12 @@ class FermionClientConfig:
 
 @dataclass(slots=True)
 class _Receipt:
-    """What is known of one send of a long result."""
+    """What is known of one send of a result."""
 
     started: bool = False
-    """Whether a frame of it left: only then can it be why the connection ends."""
+    """Whether a frame of it left: only then can it arrive, or be why the connection ends."""
+    sent: bool = False
+    """Whether its last frame left."""
     answered_at: float | None = None
     """When the peer answered the ping that follows its last frame (loop time)."""
 
@@ -1095,8 +1097,16 @@ async def _send_result(ws: Any, entry: _Queued, receipt: _Receipt) -> None:
     if ask is not None:
         await ask(entry.frame, receipt)
         return
-    receipt.started = True
-    await ws.send(entry.frame)
+    await _finish(ws)  # its turn: a frame is written as soon as its send begins
+    receipt.started = bool(getattr(ws, "is_open", True))
+    try:
+        await ws.send(entry.frame)
+    except asyncio.CancelledError:  # given up: written all the same, and perhaps on its way
+        ask_behind = getattr(ws, "ask", None)
+        if ask_behind is not None:
+            ask_behind(receipt)
+        raise
+    receipt.sent = True
     receipt.answered_at = _now()
 
 
@@ -1163,7 +1173,9 @@ class _ResultOutbox:
 
     @staticmethod
     def _unfinished(entry: _Queued) -> bool:
-        return entry.receipt is None or entry.receipt.answered_at is None
+        """Whether its last send did not end, as far as one knows."""
+        receipt = entry.receipt
+        return receipt is None or not (receipt.sent or receipt.answered_at is not None)
 
     async def send(self, result: Result) -> None:
         """Sends ``result`` on the connection held now, after the results still waiting; when that is not possible it waits, or is
@@ -1256,8 +1268,9 @@ class _ResultOutbox:
         return next((e for e in self._waiting if e.suspect), None)
 
     async def _send(self, ws: Any, entry: _Queued) -> None:
-        """Sends one result, which stays in the queue meanwhile. A long one whose send began and failed is unconfirmed: it may
-        still arrive (the rest of it leaves after a timeout), or :meth:`ended` judges it."""
+        """Sends one result, which stays in the queue meanwhile. One whose send began and failed is unconfirmed: it may still
+        arrive (after a timeout what is left of it leaves, and a ping asks for it), or :meth:`ended` judges it. It is not sent
+        twice on a connection."""
         receipt = entry.receipt = _Receipt()
         ended = False
         try:
@@ -1265,7 +1278,7 @@ class _ResultOutbox:
                 await _send_result(ws, entry, receipt)
             ended = True
         finally:  # a cancellation too: the end of the connection cancels the send of a result held back
-            if not ended and entry.long and receipt.started and self._waiting.remove(entry):
+            if not ended and receipt.started and self._waiting.remove(entry):
                 self._unconfirmed.push(entry)
         if not self._waiting.remove(entry):
             return  # cancelled meanwhile
@@ -1441,10 +1454,11 @@ class _ResultOutbox:
         now = _now()
         refused = closed and (self._other_long_at is None or self._other_long_at + _PROBATION <= now)
         entries = self._unconfirmed.take_all()
-        for entry in entries:
+        long = [e for e in entries if e.long]
+        for entry in long:
             entry.suspect = True
-        if len(entries) == 1 and entries[0].lost(refused, now):
-            entries = [self._give_up(entries[0])]
+        if len(long) == 1 and long[0].lost(refused, now):
+            entries[entries.index(long[0])] = self._give_up(long[0])
         self._again(entries)
 
     @staticmethod
