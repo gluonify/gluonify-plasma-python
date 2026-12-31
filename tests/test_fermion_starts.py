@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any
 
@@ -273,7 +272,6 @@ def test_a_start_whose_send_failed_once_it_may_have_left_is_named_as_one_that_wa
     class Raises(Peer):
         async def send(self, message: str) -> None:
             if fails and '"t":"start"' in message:
-                await asyncio.sleep(0)  # it did not refuse at once
                 raise ConnectionError("lost")
             await super().send(message)
 
@@ -451,60 +449,46 @@ def test_nothing_follows_a_connection_that_ended() -> None:
     play(scenario)
 
 
-def test_a_connection_that_refuses_a_start_at_once_keeps_it_queued_and_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fermion, "_START_RETRY", 0.05, raising=False)
-
-    class Refuses(Peer):
-        """A connector of its own: it does not say whether it is open."""
-
-        attempts = 0
-
-        async def send(self, message: str) -> None:
-            if '"t":"start"' in message:
-                self.attempts += 1
-                if self.attempts < 4:
-                    raise ConnectionError("not now")
-            await super().send(message)
-
-    async def scenario() -> None:
-        peer = Refuses()
-        async with serving(peer) as node:
-            await node.start_workflow("w", "s1")
-            assert (node.pending_count, starts(peer)) == (1, [])
-            await until(lambda: bool(starts(peer)), "the start")
-            await asyncio.sleep(0.1)
-            assert (starts(peer), peer.attempts, node.pending_count) == (["s1"], 4, 0)
-
-    play(scenario)
-
-
-def test_a_connection_that_writes_then_raises_gets_a_start_a_few_times_at_most_and_ever_less_often(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("writes", [True, False], ids=["writes-then-raises", "refuses"])
+def test_a_connection_that_does_not_say_whether_it_is_open_gets_a_start_once(
+    writes: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(fermion, "_START_RETRY", 0.02)
-    at: list[float] = []
+    monkeypatch.setattr(fermion, "_START_RETRY", 0.03)
 
-    class WritesThenRaises(Peer):
-        """A connector of its own, that does not say whether it is open: nothing tells that the start left."""
+    class Raises(Peer):
+        """A fermion whose executions are short: a copy that comes once one is over runs it again in full."""
+
+        attempts = runs = 0
+        over = 0.0
 
         async def send(self, message: str) -> None:
-            if '"t":"start"' in message:
-                at.append(asyncio.get_running_loop().time())
-                raise ConnectionError("lost")
-            await super().send(message)
+            if '"t":"start"' not in message:
+                await super().send(message)
+                return
+            self.attempts += 1
+            now = asyncio.get_running_loop().time()
+            if writes and now >= self.over:
+                self.runs += 1
+                self.over = now + 0.01
+            raise ConnectionError("lost")
 
     async def scenario() -> None:
-        async with serving(WritesThenRaises()) as node:
+        peer, last = Raises(), Peer()
+        async with serving(peer, last) as node:
             await node.start_workflow("w", "s1")
-            await until(lambda: node.pending_count == 0, "the last time")
-            await asyncio.sleep(0.5)
-            assert len(at) == 5
-            pauses = [later - earlier for earlier, later in pairwise(at)]
-            assert all(pause >= 0.02 * 2**n for n, pause in enumerate(pauses[1:])), pauses
+            assert node.pending_count == 0
+            await heard(node, peer)  # of another execution: from there on s1 is not followed
+            await asyncio.sleep(0.4)
+            assert (peer.attempts, peer.runs) == (1, int(writes))
+            peer.end("cut")
+            await settled(node, last)
+            assert starts(last) == []
 
-    with caplog.at_level(logging.INFO, logger="gluonify.fermion"):
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
         play(scenario)
-    assert any("sent, not confirmed correlationIds=s1" in r.getMessage() for r in caplog.records), "it is followed from then on"
+    assert named(caplog, "correlationId=s1") == ["fermion-node=send correlationId=s1 error=lost, may have left, not queued"], (
+        "never said to be queued"
+    )
 
 
 def test_a_start_that_a_closed_connection_refuses_is_never_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -793,12 +777,10 @@ def test_a_start_leaves_the_queue_when_it_is_handed_over_and_can_be_again_after_
     start = fermion._WrittenStart("s1", "{}")
     outbox.queue(start)
     for _ in range(3):
-        start.refusals = 5
         outbox.handed(start)
         assert outbox.waiting == []
         outbox.refused()
         assert outbox.waiting == [start]
-        assert start.refusals == 0, "nothing was applied: it is given anew"
 
 
 def test_a_long_start_is_no_more_followed_by_a_ping_than_before() -> None:

@@ -14,7 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
-from test_fermion_frames import Answers, StrictServer, command, play, until
+from test_fermion_frames import Answers, StrictServer, command, noise, play, until
 from websockets.exceptions import InvalidURI
 
 from gluonify import fermion
@@ -235,6 +235,11 @@ def no_proxy(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
         f"http://{PASSWORD}@proxy:3128",
         f"ftp://{USER}:{PASSWORD}@proxy:3128",
         f"//{USER}:{PASSWORD}@proxy:3128",
+        f"{USER}:{PASSWORD}://more@proxy:3128",
+        f"{USER}:more://{PASSWORD}@proxy:3128",
+        f"//{USER}:{PASSWORD}://more@proxy:3128",
+        f"{PASSWORD}/x://more@proxy:3128",
+        f"http:{USER}:{PASSWORD}://more@proxy:3128",
     ],
 )
 @pytest.mark.parametrize("variable", ["https_proxy", "HTTPS_PROXY", "wss_proxy", "WSS_PROXY", "socks_proxy", "SOCKS_PROXY"])
@@ -276,6 +281,24 @@ def test_the_reason_of_a_tls_failure_is_told(logged: Everything, user: str) -> N
         raise ssl.SSLCertVerificationError(1, "certificate verify failed: certificate has expired")
 
     assert "certificate has expired" in failure(logged, f"wss://{user}fermion", refuses)
+
+
+def test_an_error_that_quotes_two_addresses_tells_neither_user_part(logged: Everything) -> None:
+    def refuses(url: str) -> Any:
+        raise RuntimeError(f"via {USER}:{PASSWORD}@proxy to https://x@y")
+
+    assert "error=RuntimeError: ...y" in failure(logged, "wss://fermion", refuses)
+
+
+@pytest.mark.parametrize("mark", ["?", "#", "/?", "/path?"])
+def test_what_follows_the_path_of_the_address_is_not_told(logged: Everything, mark: str) -> None:
+    def refuses(url: str) -> Any:
+        raise RuntimeError(f"cannot open {url}")
+
+    url = f"wss://fermion{mark}token={TOKEN}"
+    clean(repr(FermionNode(url, "app", "1", lambda: TOKEN)))
+    line = failure(logged, url, refuses)
+    assert f"url=wss://fermion{mark[:-1].rstrip('/')}/ws/fermion/app-1 error=cannot open wss://fermion" in line
 
 
 def test_a_port_that_is_a_piece_of_a_password_is_not_told(logged: Everything) -> None:
@@ -327,6 +350,34 @@ def test_each_frame_leaves_one_debug_line_with_its_type_its_ids_and_its_size(log
     start = next(m for m in sent if '"t":"start"' in m)
     assert f"frame-out type=start correlationId=s1 taskId=None bytes={len(start.encode())}" in told
     assert [w for w in ("marker-result", "marker-payload", "marker-task", TOKEN) if w in logged.text] == []
+
+
+@pytest.mark.parametrize("kind", ["start", "progress", "result"])
+def test_a_frame_has_its_line_when_its_turn_comes(logged: Everything, kind: str) -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        config = fermion.FermionClientConfig(send_timeout=0.1)
+        async with server.listening() as url:
+            node = FermionNode(url, "app", "1", lambda: TOKEN, [Answers()], heartbeat_interval=0, config=config)
+            running = asyncio.create_task(node.run())
+            await until(lambda: node.connected, "the connection")
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            first = Result.ok(replace(command(), correlation_id="long"), {"text": noise(8_000_000)})
+            await node._deliver(first)  # given up, its rest is still leaving
+            if kind == "start":
+                await node.start_workflow("w", "late")
+            elif kind == "progress":
+                await node._send_progress(fermion.Progress.of(replace(command(), correlation_id="late")))
+            else:
+                await node._deliver(Result.ok(replace(command(), correlation_id="late", task_id="t-2"), {"text": noise(60_000)}))
+            assert "type=result correlationId=long" in logged.text
+            assert f"frame-out type={kind} correlationId=late" not in logged.text
+            peer.transport.abort()
+            await node.stop()
+            await asyncio.wait_for(running, 5)
+
+    play(scenario)
 
 
 def test_a_frame_is_not_measured_when_nobody_reads_its_line(logged: Everything) -> None:
