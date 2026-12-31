@@ -47,6 +47,42 @@ from .tls import client_context
 
 log = logging.getLogger(__name__)
 
+_TEXT_LENGTH = 500
+"""How much of a text a log line of this module holds, in characters before the escapes."""
+
+
+def _logged(text: str, length: int = _TEXT_LENGTH) -> str:
+    """``text`` for a log line: ids come from requests and texts from fermion, so what does not print (a line break, a terminal's
+    escape) is written as Python writes it in a text, and a long one is cut."""
+    cut = text[:length] + ("..." if len(text) > length else "")
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in cut)
+
+
+def _one_line(record: logging.LogRecord) -> bool:
+    """A filter that lets every line of this module through, its texts and errors made safe by :func:`_logged`: no line written
+    here can forget it. A traceback stays as it is."""
+    if isinstance(record.args, tuple):
+        record.args = tuple(_logged(str(arg)) if isinstance(arg, str | BaseException) else arg for arg in record.args)
+    return True
+
+
+log.addFilter(_one_line)
+
+
+def _trace(way: str, frame: str | bytes, about: Any) -> None:
+    """The DEBUG line of a frame, ``out`` when its send begins, ``in`` when it was read: its type, ids and size, never what it
+    holds. ``about``: the message, or what waits to be sent with the same names."""
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            "fermion-node=frame-%s type=%s correlationId=%s taskId=%s bytes=%d",
+            way,
+            about.T,
+            getattr(about, "correlation_id", None),
+            getattr(about, "task_id", None),
+            len(frame if isinstance(frame, bytes) else frame.encode()),
+        )
+
+
 PROTOCOL = 1
 """Protocol version announced in :class:`Auth` (unchanged by the additive frames ``done`` and ``cancel``)."""
 
@@ -708,13 +744,25 @@ def _without_user(address: str) -> str:
 
 
 def _told(error: BaseException, url: str, shown: str) -> str:
-    """The text of ``error``, which may quote ``url`` or a proxy's address, without a user name or password."""
-    if isinstance(error, ValueError) and url != shown:
-        return type(error).__name__  # the port of a badly cut address is a piece of the password
-    return _USER_PART.sub("://", str(error).replace(url, shown))
+    """The text of ``error``, which may quote ``url``, or the address of a proxy or of a redirection, without a user name or
+    password; its type when it has no text. A user part has no sure beginning (a password may hold anything), so everything goes
+    from the first ``://``, or from the start when there is none, to the last ``@``."""
+    kind = type(error).__name__
+    if isinstance(error, ValueError) and not isinstance(error, OSError) and url != shown:
+        return kind  # the port of a badly cut address is a piece of the password; a TLS error is an OSError too, and is told
+    text = _PORT.sub("the port is not a number", str(error).replace(url, _HERE))
+    if "@" in text:
+        text = _SCHEME.sub("this scheme isn't supported", text)  # the user name, when the address has no scheme
+        head, separator, rest = text.partition("://")
+        text = head + separator + rest.rpartition("@")[2] if "@" in rest else f"{kind}: ...{text.rpartition('@')[2]}"
+    return text.replace(_HERE, shown) or kind
 
 
-_USER_PART = re.compile(r"://\S*@")
+_HERE = "\0"
+"""Stands for the node's address, already told without its user part, whose own ``@`` (a node's name) is not one."""
+
+_PORT = re.compile(r"Port could not be cast to integer value as .*", re.DOTALL)
+_SCHEME = re.compile(r"scheme \S* isn't supported")
 
 
 def ws_url(base: str, app_id: str, node_id: str) -> str:
@@ -752,7 +800,8 @@ Connector = Callable[[str], Any]
 """Opens a WebSocket: returns an async context manager yielding an object with ``send``, ``close`` and async iteration.
 
 ``send`` receives each message whole, as text: the connection cuts a long one into frames of at most 65,536 bytes, fermion's limit
-(the default connector does)."""
+(the default connector does). The object must also have ``is_open``, a bool: whether a message can still leave. Without it nothing
+tells a start that left from one that did not when ``send`` raises."""
 
 
 _MATRIX_PARTS = 3
@@ -855,7 +904,19 @@ _KEPT_START_BYTES = 16 * 1024 * 1024
 :data:`DEFAULT_RESULT_QUEUE_BYTES`. The first one is always kept."""
 
 _START_RETRY = 1.0
-"""How long, in seconds, before a start that a live connection did not take is tried again on it."""
+"""How long, in seconds, before a start that a live connection did not take is tried again on it; twice as long each time."""
+
+_START_RETRY_MOST = 60.0
+"""The longest of these pauses."""
+
+_START_ATTEMPTS = 5
+"""How many times a start is given to connections that do not say whether they are open and refuse it at once: one of them may
+have written it before it raised."""
+
+
+def _longer(pause: float) -> float:
+    return min(2 * pause, _START_RETRY_MOST)
+
 
 _NAMED = 100
 """How many starts one log line names; the others are counted (Java ``SentStarts.NAMED``)."""
@@ -967,6 +1028,7 @@ class _Queued:
     """A result: the ids that identify its task, whether it succeeded, the frame to send and its UTF-8 size, and what happened to
     its sends so far. Compared by identity."""
 
+    T: ClassVar[str] = Result.T
     task_id: str | None
     correlation_id: str
     global_transaction_id: str | None
@@ -1169,6 +1231,7 @@ class _Ending(Enum):
 async def _send_result(ws: Any, entry: _Queued, receipt: _Receipt) -> None:
     """Sends a result; a long one is followed by a ping, whose answer is noted in ``receipt``, also after the caller gave up.
     On the connection of a connector that cannot ask, a long result sent is taken for answered."""
+    _trace("out", entry.frame, entry)
     ask = getattr(ws, "send_asking", None) if entry.long else None
     if ask is not None:
         await ask(entry.frame, receipt)
@@ -1619,22 +1682,18 @@ async def _wait(event: asyncio.Event, delay: float | None) -> None:
         return
 
 
-def _logged_id(correlation_id: str) -> str:
-    """``correlation_id`` for a log line: it may come from a request, so what does not print (a line break, a terminal's escape)
-    is written as Python writes it in a text, and a long one is cut."""
-    text = correlation_id[:_ID_LENGTH] + ("..." if len(correlation_id) > _ID_LENGTH else "")
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
-
-
 @dataclass(slots=True, eq=False)
 class _WrittenStart:
     """A start: its ``correlationId`` and its text, written once: fermion ignores a copy only when nothing in it changed.
     Compared by identity."""
 
+    T: ClassVar[str] = Start.T
     correlation_id: str
     frame: str
     handed: bool = False
     """Whether the connection held now may have been given its last byte: fermion can then have received it."""
+    refusals: int = 0
+    """How many times a connection that does not say whether it is open refused it at once."""
 
     size: int = field(init=False)
     """The UTF-8 size of the frame."""
@@ -1658,7 +1717,7 @@ class _Names:
     def add(self, start: _WrittenStart) -> None:
         self.count += 1
         if len(self._first) < _NAMED:
-            self._first.append(_logged_id(start.correlation_id))
+            self._first.append(_logged(start.correlation_id, _ID_LENGTH))
 
     def __str__(self) -> str:
         more = self.count - len(self._first)
@@ -1715,13 +1774,14 @@ class _StartOutbox:
             log.warning(
                 "fermion-node=start-dropped correlationId=%s: it waited to be sent, and fermion answered for this correlationId:"
                 " not sent; if the answer was for another start, submit this one again under another correlationId",
-                _logged_id(correlation_id),
+                _logged(correlation_id, _ID_LENGTH),
             )
 
     def refused(self) -> None:
         """Fermion never signed the connection in, so it applied nothing: the starts followed wait again, before the others."""
         for start in self._followed:
             start.handed = False
+            start.refusals = 0
         self.waiting[:0] = self._followed
         if self._beyond.count:
             log.warning(
@@ -1798,8 +1858,9 @@ class FermionNode:
     ) -> None:
         settings = config or FermionClientConfig()
         self.url = ws_url(url, app_id, node_id)
-        path = _node_path(app_id, node_id)
-        self._shown_url = _without_user(self.url.removesuffix(path)) + path
+        # from ``url``: one cut at a ? or # inside its password keeps a piece of it, and no @
+        told = re.split("[?#]", _without_user(url).rpartition("://")[2])[0].rstrip("/")
+        self._shown_url = f"{self.url.partition('://')[0]}://{told}{_node_path(app_id, node_id)}"
         self.app_id = app_id
         self.node_id = node_id
         self._token = token
@@ -1896,7 +1957,7 @@ class FermionNode:
             if ws is not None and not self._starts.waiting and await self._submit_now(ws, start):
                 return
             if self._stop.is_set():
-                log.warning("fermion-node=shutdown correlationId=%s start not submitted", _logged_id(correlation_id))
+                log.warning("fermion-node=shutdown correlationId=%s start not submitted", _logged(correlation_id, _ID_LENGTH))
                 return
             if self._starts.full:
                 raise FermionQueueFullError(f"fermion is unreachable and {len(self._starts.waiting)} start frames already wait")
@@ -1908,8 +1969,9 @@ class FermionNode:
             await self._send_start(ws, start)
         except Exception as e:
             if start.handed or not self._stop.is_set():
+                told, name = _told(e, self.url, self._shown_url), _logged(start.correlation_id, _ID_LENGTH)
                 fate = "may have left, not queued" if start.handed else "queued"
-                log.warning("fermion-node=send correlationId=%s error=%r, %s", _logged_id(start.correlation_id), e, fate)
+                log.warning("fermion-node=send correlationId=%s error=%s, %s", name, told, fate)
             return start.handed
         return True
 
@@ -1922,6 +1984,7 @@ class FermionNode:
     async def _follow_starts(self, ws: Any) -> None:
         """Sends, for as long as the connection lives, the starts it did not take at once: their turn did not come behind a long
         message, or a long one had not left whole."""
+        pause = _START_RETRY
         while True:
             await self._starts.queued.wait()
             self._starts.queued.clear()
@@ -1931,12 +1994,16 @@ class FermionNode:
                     await self._replay_starts(ws)
             except Exception as e:
                 log.debug("fermion-node=start follow error=%s", _told(e, self.url, self._shown_url))
-                await asyncio.sleep(_START_RETRY)
+                await asyncio.sleep(pause)
+                pause = _longer(pause)
                 self._starts.queued.set()
+            else:
+                pause = _START_RETRY
 
     async def _send_start(self, ws: Any, start: _WrittenStart) -> None:
         """Sends a start, bounded, and notes when its last byte is given to the connection: from there on it may have arrived,
         even when this fails. No ping confirms it: fermion answers nothing for a start it took."""
+        _trace("out", start.frame, start)
         try:
             async with asyncio.timeout(self._send_timeout):
                 send_whole = getattr(ws, "send_whole", None) if start.long and hasattr(ws, "finish") else None
@@ -1951,20 +2018,28 @@ class FermionNode:
 
     async def _hand_over(self, ws: Any, start: _WrittenStart) -> None:
         """Sends a start in one call. On a connection that does not say whether it is open, one that refuses at once, before its
-        ``send`` waited for anything, has sent nothing."""
+        ``send`` waited for anything, is taken to have sent nothing, :data:`_START_ATTEMPTS` times at most: it cannot be told from
+        one that wrote the start and then failed."""
         is_open = getattr(ws, "is_open", None)
         if is_open:
             self._starts.handed(start)
         waits = asyncio.get_running_loop().call_soon(self._starts.handed, start) if is_open is None else None
         try:
             await ws.send(start.frame)
+        except Exception:
+            start.refusals += 1
+            if is_open is None and start.refusals >= _START_ATTEMPTS:
+                self._starts.handed(start)
+            raise
         finally:
             if waits is not None:
                 waits.cancel()
         self._starts.handed(start)
 
-    async def _send_noting(self, ws: Any, frame: str, bound: float) -> None:
-        """Sends a frame that is not a result; a long one is noted: a close that follows may be its own."""
+    async def _send_noting(self, ws: Any, msg: FermionMsg, bound: float) -> None:
+        """Sends a heartbeat or an event; a long one is noted: a close that follows may be its own."""
+        frame = to_json(msg)
+        _trace("out", frame, msg)
         try:
             async with asyncio.timeout(bound):
                 await ws.send(frame)
@@ -2033,20 +2108,17 @@ class FermionNode:
         if not token:
             raise RuntimeError("no fermion token")
         async with self._lock:
-            async with asyncio.timeout(self._send_timeout):
-                await ws.send(to_json(Auth(token)))
-            async with asyncio.timeout(self._send_timeout):
-                await ws.send(to_json(self.hello()))
+            await self._send_on(ws, Auth(token))
+            await self._send_on(ws, self.hello())
             self._ws = ws
             self.sessions += 1
             log.info("fermion-node=connected url=%s", self._shown_url)
             await self._results.replay(ws)
             await self._replay_starts(ws)
-            # the frames are written before the first send: a task that ends during one leaves the running set meanwhile
-            beats = [to_json(Progress.of(running.context.command)) for running in self._running.values()]
+            # the heartbeats are built before the first send: a task that ends during one leaves the running set meanwhile
+            beats = [Progress.of(running.context.command) for running in self._running.values()]
             for beat in beats:
-                async with asyncio.timeout(self._send_timeout):
-                    await ws.send(beat)
+                await self._send_on(ws, beat)
             await self._results.replay_suspects(ws)
         followers = [asyncio.create_task(self._results.follow(ws)), asyncio.create_task(self._follow_starts(ws))]
         try:
@@ -2080,6 +2152,7 @@ class FermionNode:
         except FermionProtocolError as e:
             log.warning("fermion-node=frame error=%s", e)
             return None
+        _trace("in", raw, msg)
         if isinstance(msg, Error) and not msg.correlation_id:
             self._ending = _Ending.of(raw)
             log.warning("fermion-node=ended by=fermion signedIn=%s message=%s", self._ending.name, msg.message)
@@ -2121,7 +2194,7 @@ class FermionNode:
         if ws is None:
             return False
         try:
-            await self._send_noting(ws, to_json(msg), self._progress_timeout)
+            await self._send_noting(ws, msg, self._progress_timeout)
             return True
         except Exception as e:
             log.debug("fermion-node=progress error=%s", e)
@@ -2134,9 +2207,11 @@ class FermionNode:
         await self._send_progress(Progress.of(command))
 
     async def _send_on(self, ws: Any, msg: FermionMsg) -> None:
-        """Sends ``msg`` on ``ws`` (the connection a frame came by), bounded by ``send_timeout``."""
+        """Sends ``msg`` on ``ws``, not always the connection held now, bounded by ``send_timeout``."""
+        frame = to_json(msg)
+        _trace("out", frame, msg)
         async with asyncio.timeout(self._send_timeout):
-            await ws.send(to_json(msg))
+            await ws.send(frame)
 
     async def _execute(self, command: Command) -> None:
         handler = self._handlers.get(command.action)
