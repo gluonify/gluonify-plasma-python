@@ -19,7 +19,6 @@ from websockets.frames import Frame, Opcode
 from gluonify import fermion
 from gluonify._frames import fragments
 from gluonify.fermion import (
-    _FRAGMENT_BYTES,
     Command,
     FermionClientConfig,
     FermionNode,
@@ -36,6 +35,9 @@ FRAME_LIMIT = 65_536
 """Fermion's limit on the payload of one frame, as it travels (compressed when compression is negotiated)."""
 
 TEXT, CONTINUATION = 1, 0
+
+LONGEST = max(len(piece) for piece in fragments(b"x" * 200_000))
+"""The longest payload the node puts in one frame, before compression."""
 
 
 @dataclass(frozen=True)
@@ -219,17 +221,17 @@ def test_a_message_without_compression_is_cut_between_characters() -> None:
         assert [f.opcode for f in frames] == [TEXT, *[CONTINUATION] * (len(frames) - 1)]
         assert [f.fin for f in frames] == [*[False] * (len(frames) - 1), True]
         assert "".join(f.payload.decode() for f in frames) == server.messages[-1]
-        assert max(len(f.payload) for f in frames) <= _FRAGMENT_BYTES
+        assert max(len(f.payload) for f in frames) <= LONGEST
 
     play(scenario)
 
 
 @pytest.mark.parametrize("head", range(5))
 def test_fragments_never_end_inside_a_character(head: int) -> None:
-    text = "a" * head + "\U0001f600" * _FRAGMENT_BYTES
+    text = "a" * head + "\U0001f600" * LONGEST
     pieces = list(fragments(text.encode()))
     assert "".join(piece.decode() for piece in pieces) == text
-    assert all(_FRAGMENT_BYTES - 4 < len(piece) <= _FRAGMENT_BYTES for piece in pieces[:-1])
+    assert all(LONGEST - 4 < len(piece) <= LONGEST for piece in pieces[:-1])
 
 
 def dense(size: int) -> str:
@@ -263,21 +265,21 @@ def test_a_payload_that_grows_under_compression_still_fits_in_a_frame() -> None:
     extension = ClientPerMessageDeflateFactory(compress_settings={"memLevel": 5}).process_response_params(
         [("client_max_window_bits", "12"), ("server_max_window_bits", "12")], []
     )
-    data = random.Random(91).randbytes(_FRAGMENT_BYTES)  # noqa: S311 - test data
+    data = random.Random(91).randbytes(LONGEST)  # noqa: S311 - test data
     grown = extension.encode(Frame(Opcode.TEXT, data, fin=False))
-    assert _FRAGMENT_BYTES < len(grown.data) <= FRAME_LIMIT
+    assert LONGEST < len(grown.data) <= FRAME_LIMIT
 
 
 def test_the_longest_fragment_fits_in_a_frame_whatever_compression_makes_of_it() -> None:
     # zlib's deflateBound for the window and memory level of websockets: one more bit per byte, and the block headers
-    longest = _FRAGMENT_BYTES + (_FRAGMENT_BYTES >> 3) + (_FRAGMENT_BYTES >> 8) + (_FRAGMENT_BYTES >> 9) + 4
+    longest = LONGEST + (LONGEST >> 3) + (LONGEST >> 8) + (LONGEST >> 9) + 4
     sync_flush = 5
     assert longest + sync_flush <= FRAME_LIMIT
 
 
 @pytest.mark.parametrize("compression", [None, "deflate"])
 def test_a_message_of_one_fragment_or_less_leaves_exactly_as_the_library_sends_it(compression: str | None) -> None:
-    messages = ["", "{}", "\u20ac" * 100, noise(_FRAGMENT_BYTES - 1), noise(_FRAGMENT_BYTES)]
+    messages = ["", "{}", "\u20ac" * 100, noise(LONGEST - 1), noise(LONGEST)]
 
     async def wire(connector: Callable[[str], Any]) -> list[WireFrame]:
         server = StrictServer(compression)

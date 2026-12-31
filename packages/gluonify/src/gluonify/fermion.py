@@ -1399,6 +1399,7 @@ class _ResultOutbox:
         remembered one is sent again, one just sent is on its way. A failure is only logged: the result waits."""
         async with self._lock:
             ws = self._current()
+            self._settle()  # one whose probation is over is sent again, not taken for on its way
             entry = self._answer(task_id)
             if ws is None or entry is None:
                 return
