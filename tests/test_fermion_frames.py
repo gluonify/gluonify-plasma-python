@@ -267,6 +267,13 @@ def test_a_payload_that_grows_under_compression_still_fits_in_a_frame() -> None:
     assert FRAGMENT_BYTES < len(grown.data) <= FRAME_LIMIT
 
 
+def test_the_longest_fragment_fits_in_a_frame_whatever_compression_makes_of_it() -> None:
+    # zlib's deflateBound for the window and memory level of websockets: one more bit per byte, and the block headers
+    longest = FRAGMENT_BYTES + (FRAGMENT_BYTES >> 3) + (FRAGMENT_BYTES >> 8) + (FRAGMENT_BYTES >> 9) + 4
+    sync_flush = 5
+    assert longest + sync_flush <= FRAME_LIMIT
+
+
 @pytest.mark.parametrize("compression", [None, "deflate"])
 def test_a_message_of_one_fragment_or_less_leaves_exactly_as_the_library_sends_it(compression: str | None) -> None:
     messages = ["", "{}", "\u20ac" * 100, noise(FRAGMENT_BYTES - 1), noise(FRAGMENT_BYTES)]
@@ -345,6 +352,68 @@ def test_a_result_whose_connection_is_cut_during_the_send_waits_and_arrives_on_t
             assert len(node._results._sent) == 0, "never counted as sent"
             await until(lambda: bool(server.of(Result)), "the result on the next connection")
             assert (node.sessions, node.queued_result_count, len(server.of(Result))) == (2, 0, 1)
+
+    play(scenario)
+
+
+def test_a_stop_lets_the_long_message_being_sent_leave_and_closes_normally() -> None:
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url, running(url, Answers()) as node:
+            peer = server.connections[0]
+            peer.transport.pause_reading()
+            sending = asyncio.create_task(node._deliver(Result.ok(command(), {"text": noise(8_000_000)})))
+            await until(lambda: node._ws is not None and node._ws._sending is not None, "the first frames")
+            asyncio.get_running_loop().call_later(0.2, peer.transport.resume_reading)
+            await node.stop()
+            await sending
+            await peer.wait_closed()
+            assert len(server.of(Result)) == 1
+            assert peer.close_code == 1000
+
+    play(scenario)
+
+
+def test_a_stop_does_not_wait_longer_than_its_bound_for_a_peer_that_no_longer_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fermion, "_CLOSE_TIMEOUT", 0.5)
+
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url, running(url, Answers()) as node:
+            server.connections[0].transport.pause_reading()
+            sending = asyncio.create_task(node._deliver(Result.ok(command(), {"text": noise(8_000_000)})))
+            await until(lambda: node._ws is not None and node._ws._sending is not None, "the first frames")
+            started = asyncio.get_running_loop().time()
+            await node.stop()
+            assert asyncio.get_running_loop().time() - started < 1
+            server.connections[0].transport.abort()
+            await sending
+
+    play(scenario)
+
+
+def test_a_heartbeat_waits_behind_a_long_message_instead_of_being_dropped() -> None:
+    class Waits(Answers):
+        async def handle(self, context: TaskContext) -> dict[str, Any]:
+            await context.cancelled.wait()
+            return {}
+
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url, running(url, Waits(), heartbeat_interval=0) as node:
+            node._progress_timeout = 0.1
+            peer = server.connections[0]
+            await peer.send(to_json(command()))
+            await until(lambda: bool(node._running), "the task")
+            peer.transport.pause_reading()
+            sending = asyncio.create_task(node._deliver(Result.ok(replace(command(), task_id="t-2"), {"text": noise(8_000_000)})))
+            await until(lambda: node._ws is not None and node._ws._sending is not None, "the first frames")
+            await peer.send(to_json(command()))  # sent again: a heartbeat answers
+            await asyncio.sleep(0.3)  # longer than the bound of a heartbeat
+            peer.transport.resume_reading()
+            await sending
+            await until(lambda: len(server.of(Progress)) == 1, "the heartbeat, after the message")
+            assert node.sessions == 1
 
     play(scenario)
 

@@ -811,7 +811,28 @@ _PROGRESS_TIMEOUT = 5.0
 """Upper bound, in seconds, of the send of a heartbeat or an event (the smaller of this and ``send_timeout``)."""
 
 _CLOSE_TIMEOUT = 5.0
-"""Bound, in seconds, on the close of the connection by :meth:`FermionNode.stop`."""
+"""Bound, in seconds, on the close of the connection by :meth:`FermionNode.stop`, the wait for a long message included."""
+
+_FINISH_SHARE = 0.8
+"""Share of :data:`_CLOSE_TIMEOUT` left to a long message being sent, before the close cuts it."""
+
+
+async def _finish(ws: Any) -> None:
+    """Waits until ``ws`` is not sending a long message (at once for the connection of a connector that does not tell)."""
+    finish = getattr(ws, "finish", None)
+    if finish is not None:
+        await finish()
+
+
+async def _close(ws: Any) -> None:
+    """Closes ``ws`` within :data:`_CLOSE_TIMEOUT`, after the long message being sent if it leaves in time."""
+    async with asyncio.timeout(_CLOSE_TIMEOUT):
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT * _FINISH_SHARE):
+                await _finish(ws)
+        except TimeoutError:
+            log.warning("fermion-node=close a long message is cut, the peer does not read it")
+        await ws.close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1185,13 +1206,14 @@ class FermionNode:
             self._pending.append(start)
 
     async def stop(self) -> None:
-        """Ends :meth:`run`: closes the connection first (a send stalled on it then fails at once), then cancels the running
-        tasks. A result produced meanwhile is still sent while the connection is open, and dropped with a warning otherwise."""
+        """Ends :meth:`run`: closes the connection first (a long message being sent has 4 s to leave; a send stalled on the
+        connection then fails at once), then cancels the running tasks. A result produced meanwhile is still sent while the
+        connection is open, and dropped with a warning otherwise."""
         self._stop.set()
         ws = self._ws
         if ws is not None:
             try:
-                await asyncio.wait_for(ws.close(), _CLOSE_TIMEOUT)
+                await _close(ws)
             except Exception as e:
                 log.debug("fermion-node=close error=%s", e)
         for task in self._tasks:
@@ -1287,6 +1309,12 @@ class FermionNode:
             log.debug("fermion-node=progress error=%s", e)
             return False
 
+    async def _send_beat(self, command: Command) -> None:
+        """Sends a heartbeat once the long message being sent has left: its own bound counts from there, else it would be lost
+        behind every message that takes longer than that."""
+        await _finish(self._ws)
+        await self._send_progress(Progress.of(command))
+
     async def _send_on(self, ws: Any, msg: FermionMsg) -> None:
         """Sends ``msg`` on ``ws`` (the connection a frame came by), bounded by ``send_timeout``."""
         async with asyncio.timeout(self._send_timeout):
@@ -1328,7 +1356,7 @@ class FermionNode:
                 command.correlation_id,
                 command.task_id,
             )
-            await self._send_progress(Progress.of(command))
+            await self._send_beat(command)
             return False
         if self._results.success_of(command.task_id) is not None:
             log.info(
@@ -1350,7 +1378,7 @@ class FermionNode:
     async def _beat(self, command: Command) -> None:
         while True:
             await asyncio.sleep(self._heartbeat)
-            await self._send_progress(Progress.of(command))
+            await self._send_beat(command)
 
     def _find(self, cancel: Cancel) -> _Running | None:
         """The running task ``cancel`` names: by its entry when the cancel carries a ``task_id`` (a task started without one is

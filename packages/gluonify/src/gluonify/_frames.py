@@ -54,6 +54,12 @@ class FramedConnection(ClientConnection):
         await asyncio.wait({sending})  # unlike awaiting the task, a cancelled wait leaves it running
         sending.result()
 
+    async def finish(self) -> None:
+        """Waits until no long message is being sent. A close before that would cut the message (the library fails the connection
+        inside a fragmented message, code 1011)."""
+        async with self._turn:
+            pass
+
     def _sent(self, sending: asyncio.Task[None]) -> None:
         self._sending = None
         self._turn.release()
