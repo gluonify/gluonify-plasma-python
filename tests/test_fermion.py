@@ -1433,3 +1433,13 @@ def test_a_start_that_cannot_be_written_is_refused_at_once_and_never_queued(
         assert (node.pending_count, link.sent) == (0, [])
 
     play(scenario)
+
+
+def test_a_start_without_a_correlation_id_is_refused_at_once() -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        with pytest.raises(ValueError, match="correlation_id"):
+            await node.start_workflow("w", "")
+        assert node.pending_count == 0
+
+    play(scenario)

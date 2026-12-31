@@ -1644,7 +1644,10 @@ class FermionNode:
         """Submits a workflow; during an outage the frame waits in the bounded queue (full: :class:`FermionQueueFullError`).
 
         A start that cannot be written is refused at once and never queued: ``ValueError`` for a text that holds half of a
-        surrogate pair (it has no UTF-8 form), ``TypeError`` for a value that is not JSON."""
+        surrogate pair (it has no UTF-8 form), ``TypeError`` for a value that is not JSON. So is one without a ``correlation_id``
+        (``ValueError``): fermion could only answer it by an error that names no execution, which ends the connection."""
+        if not correlation_id:
+            raise ValueError("a start needs a correlation_id")
         start = Start(workflow, correlation_id, global_transaction_id, dict(payload or {}), organization)
         _writable(start)
         async with self._lock:
