@@ -556,6 +556,14 @@ def to_json(msg: FermionMsg) -> str:
     return json.dumps({"t": msg.T, **msg.to_dict()}, separators=(",", ":"), ensure_ascii=False)
 
 
+def _writable(msg: FermionMsg) -> None:
+    """Raises when ``msg`` cannot be written; the error does not repeat its content."""
+    try:
+        to_json(msg).encode()
+    except UnicodeEncodeError as e:
+        raise ValueError(f"the {msg.T} frame holds half of a surrogate pair at character {e.start}: not a UTF-8 text") from None
+
+
 def from_json(text: str | bytes) -> FermionMsg:
     """Reads a frame; unknown fields are ignored, an unknown type raises :class:`FermionProtocolError`."""
     try:
@@ -1157,8 +1165,12 @@ class FermionNode:
         global_transaction_id: str | None = None,
         organization: str | None = None,
     ) -> None:
-        """Submits a workflow; during an outage the frame waits in the bounded queue (full: :class:`FermionQueueFullError`)."""
+        """Submits a workflow; during an outage the frame waits in the bounded queue (full: :class:`FermionQueueFullError`).
+
+        A start that cannot be written is refused at once and never queued: ``ValueError`` for a text that holds half of a
+        surrogate pair (it has no UTF-8 form), ``TypeError`` for a value that is not JSON."""
         start = Start(workflow, correlation_id, global_transaction_id, dict(payload or {}), organization)
+        _writable(start)
         async with self._lock:
             ws = self._ws
             if ws is not None and not self._pending:

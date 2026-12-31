@@ -1408,3 +1408,23 @@ def test_a_running_entry_is_its_own_registration_even_with_equal_fields() -> Non
         assert not node._running
 
     play(scenario)
+
+
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [({"text": "private \ud83d"}, ValueError), ({"nested": [{"\udc00": 1}]}, ValueError), ({"at": object()}, TypeError)],
+)
+@pytest.mark.parametrize("connected", [True, False])
+def test_a_start_that_cannot_be_written_is_refused_at_once_and_never_queued(
+    payload: dict[str, Any], error: type[Exception], connected: bool
+) -> None:
+    async def scenario() -> None:
+        node = FermionNode("http://127.0.0.1:9", "a", "0", lambda: "t")
+        link = Link()
+        node._ws = link if connected else None
+        with pytest.raises(error) as refused:
+            await node.start_workflow("w", "s1", payload)
+        assert "private" not in str(refused.value), "the payload is not repeated"
+        assert (node.pending_count, link.sent) == (0, [])
+
+    play(scenario)
