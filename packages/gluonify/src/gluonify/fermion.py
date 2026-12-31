@@ -913,6 +913,9 @@ class _Queued:
     size: int
     instead: bool = False
     """Whether it is the small failure sent in the place of a result that could not be delivered."""
+    unguarded: bool = False
+    """Whether it is a ``busy`` or an ``interrupted``: fermion may keep the ``taskId`` after it, which then does not tell a second
+    one."""
     closes: int = 0
     cuts: int = 0
     last_loss: float | None = None
@@ -933,6 +936,7 @@ class _Queued:
             frame,
             len(frame.encode()),
             instead,
+            result.error_kind in (BUSY, INTERRUPTED),
         )
 
     @property
@@ -1336,6 +1340,7 @@ class _ResultOutbox:
                 # nothing is known against the results: they wait again as they were
                 self._again([*self._unconfirmed.take_all(), *self._early.take_all()])
             elif ending is not None:
+                self._name_unguarded()
                 # it may have taken what was sent; it drops a second result by its taskId only
                 again = [e for e in self._early if e.task_id is not None]
                 for entry in again:
@@ -1346,6 +1351,15 @@ class _ResultOutbox:
                 self._judge(closed)
             self._accepted, self._other_long_at, self._held_since = False, None, None
             self._trim()
+
+    def _name_unguarded(self) -> None:
+        """A ``busy`` or an ``interrupted`` is not sent again to a fermion that may have taken it: if the task came back here, the
+        second one would answer the new command. Fermion sends the task again without it."""
+        for queue in (self._unconfirmed, self._early):
+            for entry in queue:
+                if entry.unguarded:
+                    queue.remove(entry)
+                    entry.warn_unknown("fermion ended the connection, and a busy or an interrupted is not sent twice")
 
     def _again(self, entries: Sequence[_Queued]) -> None:
         for entry in entries:

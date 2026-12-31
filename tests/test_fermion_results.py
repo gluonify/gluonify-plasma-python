@@ -525,3 +525,35 @@ def test_a_waiting_result_over_the_bound_once_the_connection_ended_is_dropped() 
             assert node.queued_result_count == 0
 
     play(scenario)
+
+
+# ----- busy and interrupted -----
+
+
+@pytest.mark.parametrize("kind", [fermion.BUSY, fermion.INTERRUPTED])
+@pytest.mark.parametrize("text", ["no", LONG], ids=["short", "long"])
+@pytest.mark.parametrize(
+    ("ending", "again"),
+    [("CONNECTION_ENDED", False), ("SIGN_IN_REFUSED", True), ("UNHEARD_OF", True)],
+    ids=["ended", "refused", "unknown"],
+)
+def test_a_busy_or_an_interrupted_is_named_and_not_sent_again_after_a_signed_in_connection(
+    kind: str, text: str, ending: str, again: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def scenario() -> None:
+        outage, first, second = Peer(), Peer(), Peer()
+        async with serving(outage, first, second, reconnect_interval=0.05) as node:
+            outage.end("cut")
+            await until(lambda: not node.connected, "the outage")
+            await node._deliver(failure("guarded", kind, text))
+            await node._deliver(failure("ordinary"))
+            await until(lambda: len(first.names) == 2, "the results that waited")
+            first.end(ending)
+            await settled(node, second)
+            assert "ordinary" in second.names, "fermion drops a second one by its taskId"
+            assert ("guarded" in second.names) == again
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert len(lines(caplog, "guarded")) == (0 if again else 1)
+    assert LONG not in caplog.text
