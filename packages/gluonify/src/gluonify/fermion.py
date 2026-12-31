@@ -897,7 +897,8 @@ class _Receipt:
     sent: bool = False
     """Whether its last frame left, as its send said."""
     written: bool = False
-    """Whether its send was given up, or failed, once the whole message was handed to the network."""
+    """Whether its only frame may have been handed to the network, even when its send then fails or is given up: always, unless
+    the connection said that it was closed."""
     asked: bool = False
     """Whether a ping asks for it although its send was given up."""
     answered_at: float | None = None
@@ -1116,19 +1117,14 @@ async def _send_result(ws: Any, entry: _Queued, receipt: _Receipt) -> None:
         await ask(entry.frame, receipt)
         return
     await _finish(ws)  # its turn: a frame is written as soon as its send begins
-    is_open = getattr(ws, "is_open", None)
-    receipt.started = is_open is not False
+    receipt.started = receipt.written = bool(getattr(ws, "is_open", True))
     try:
         await ws.send(entry.frame)
     except asyncio.CancelledError:  # given up: written all the same, and perhaps on its way
-        receipt.written = True
         ask_behind = getattr(ws, "ask", None)
         if ask_behind is not None:
             receipt.asked = True
             ask_behind(receipt)
-        raise
-    except Exception:
-        receipt.written = is_open is True  # the connection was lost behind it; of another connector, it did not take it
         raise
     receipt.sent = True
     receipt.answered_at = _now()
@@ -1417,23 +1413,25 @@ class _ResultOutbox:
                 return
             self._settle()
             silent = not self._accepted
-            if not (ending is _Ending.NEVER_SIGNED_IN or (ending is _Ending.NO_CODE and silent)):
+            if ending is None:
                 self._name_unguarded()
-            if ending is _Ending.SIGNED_IN:
+                self._judge(closed)
+            elif ending is _Ending.SIGNED_IN or (ending is not _Ending.NEVER_SIGNED_IN and not silent):
                 self._signed_in_ended()
-            elif ending is None or (ending is not _Ending.NEVER_SIGNED_IN and not silent):
-                self._judge(closed and ending is None)
             else:  # nothing is known against the results: they wait again as they were
-                early = self._with_task_id() if ending is _Ending.UNKNOWN else self._early.take_all()
-                self._again([*early, *self._unconfirmed.take_all()])
+                if ending is _Ending.UNKNOWN:  # nor that it was a refusal
+                    self._name_unguarded()
+                    self._name_without_task_id(long=True)
+                self._again([*self._early.take_all(), *self._unconfirmed.take_all()])
             self._beyond.clear()
             self._accepted, self._other_long_at, self._held_since = False, None, None
             self._trim()
 
     def _signed_in_ended(self) -> None:
-        """Fermion ended a connection it had signed in: one more loss for a long result. What it read after it signed the
-        connection out is dropped: the early results may have been applied or not. Those with a ``taskId`` wait again, by which it
-        drops a second one; the others could count for a later entry of the step."""
+        """Fermion ended a connection it had signed in, by its ``code`` or because it had spoken: one more loss for a long result.
+        What it read after it signed the connection out is dropped: the early results may have been applied or not. Those with a
+        ``taskId`` wait again, by which it drops a second one; the others could count for a later entry of the step."""
+        self._name_unguarded()
         if self._beyond:
             log.warning(
                 "fermion-node=result-unknown at least %d results sent just before fermion ended the connection, beyond the %d"
@@ -1446,19 +1444,19 @@ class _ResultOutbox:
             if entry.long:
                 self._early.remove(entry)
                 self._remember(entry)  # it was signed in, and outlived it
-        again = self._with_task_id()
+        self._name_without_task_id(long=False)
+        again = self._early.take_all()
         self._judge(False)
         self._again(again)
 
-    def _with_task_id(self) -> list[_Queued]:
-        """Takes the early results; those without a ``taskId``, which a fermion that took them would not recognise, are named."""
-        again = []
-        for entry in self._early.take_all():
-            if entry.task_id is not None:
-                again.append(entry)
-            else:
-                entry.warn_unknown("fermion ended the connection, and a result without a taskId is not sent twice")
-        return again
+    def _name_without_task_id(self, *, long: bool) -> None:
+        """A result without a ``taskId`` is not sent again to a fermion that may have taken it, and would not recognise it. The
+        long ones are named only if ``long``: a fermion older than round 68 gives no ``taskId``."""
+        for queue in (self._unconfirmed, self._early):
+            for entry in queue:
+                if entry.task_id is None and entry.arrived and (long or not entry.long):
+                    queue.remove(entry)
+                    entry.warn_unknown("fermion ended the connection, and a result without a taskId is not sent twice")
 
     def _name_unguarded(self) -> None:
         """A ``busy`` or an ``interrupted`` is not sent again to a fermion that may have taken it, about which it says nothing: if
