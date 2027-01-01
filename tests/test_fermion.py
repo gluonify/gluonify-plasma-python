@@ -625,7 +625,7 @@ def test_starts_are_sent_queued_during_an_outage_replayed_and_bounded() -> None:
             await server.cut()
             await until(lambda: server.sessions > sessions, "reconnected")
             await until(lambda: node.connected, "connected again")
-            assert sum(isinstance(f, Auth) for f in server.frames) == 2
+            await until(lambda: len(server.of(Auth)) == 2, "the second auth, which the server reads in its own time")
 
     play(scenario)
 

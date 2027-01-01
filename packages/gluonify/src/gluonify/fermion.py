@@ -34,7 +34,7 @@ import logging
 import os
 import re
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
 from datetime import UTC, datetime, time, timedelta
@@ -952,6 +952,9 @@ _LOSSES_APART = 3600.0
 _PROBATION = 10.0
 """How long, in seconds, the connection must live after the answer to its ping for a long result to count as delivered."""
 
+_TELL_AT_STOP = 5.0
+"""How long, in seconds, a stop waits for the callback told of the starts left, as the Java client does."""
+
 _PROBATION_UNHEARD = 20.0
 """The same while fermion has said nothing on the connection: it may take 10 s to judge a token."""
 
@@ -1718,12 +1721,14 @@ class _Sent:
     """A start handed to the connection, without its text: what is still to say of it."""
 
     correlation_id: str
+    at: float
+    """When it was handed, then when its send ended."""
     failed: bool = False
     """Its send failed, so it may not have arrived."""
     forgotten: bool = False
-    """Fermion said something since: it is no longer followed."""
+    """Fermion said something during its send: it is no longer followed."""
     over: bool = False
-    """Fermion answered for it, or the application was told of it."""
+    """Fermion answered for it, or the application was told of it, during its send."""
 
 
 class _Names:
@@ -1759,9 +1764,15 @@ class _StartOutbox:
         """Every start handed since fermion's last word, those beyond what is kept included."""
         self._last: _Sent | None = None
         """The one handed whose send is under way."""
+        self._sending: _WrittenStart | None = None
+        """The one whose send is under way, handed or not."""
+        self._failed: dict[str, None] = {}
+        """Of those handed before fermion's last word, the ids of those whose send failed."""
+        self._recent: OrderedDict[str, float] = OrderedDict()
+        """The ids of the others, and when they left, oldest first; those the connection outlived go."""
         self._given_up: set[_WrittenStart] = set()
         """Those still waiting of which the application was told at the stop."""
-        self._untold: list[tuple[list[str], bool]] = []
+        self._untold: deque[tuple[list[str], bool]] = deque()
         self.queued = asyncio.Event()
         """Set when a start waits that the connection held now may take."""
 
@@ -1781,38 +1792,72 @@ class _StartOutbox:
         if start in self.waiting:
             self.waiting.remove(start)
         self._names.add(start)
-        self._last = _Sent(start.correlation_id)
-        self._sent.append(self._last)
+        sent = _Sent(start.correlation_id, _now())
+        self._sent.append(sent)
+        if start is self._sending:  # a long one given up leaves whole later, when its send is over
+            self._last = sent
         if self._keeps(start):
             self._followed.append(start)
         else:
             self._beyond.add(start)
 
-    def failed(self, start: _WrittenStart) -> None:
-        """The send of ``start`` failed. When it was handed, it may not have arrived: fermion's next word says nothing of it."""
-        sent, self._last = self._last, None
-        if not start.handed or sent is None:
-            return
-        sent.failed = True
-        if sent.forgotten and not sent.over:
-            self._tell([sent], may_have_started=True)
+    def sending(self, start: _WrittenStart) -> None:
+        """The send of ``start`` begins; :meth:`left` or :meth:`failed` ends it."""
+        self._sending = start
 
     def left(self) -> None:
         """The send under way ended well."""
-        self._last = None
+        sent = self._end_of_send()
+        if sent is not None:
+            sent.at = _now()
+            if sent.forgotten and not sent.over:
+                self._set_aside(sent)
 
-    def take_untold(self) -> list[tuple[list[str], bool]]:
-        """The batches (correlation ids, may have started) the application was not told of yet."""
-        untold, self._untold = self._untold, []
-        return untold
+    def failed(self) -> None:
+        """The send under way failed. If the start was handed it may be in the buffers still, or lost: no later frame of fermion
+        tells which, so the application is told at the end of the connection."""
+        sent = self._end_of_send()
+        if sent is not None:
+            sent.failed = True
+            if sent.forgotten and not sent.over:
+                self._set_aside(sent)
 
-    def _tell(self, batch: Iterable[_Sent], *, may_have_started: bool) -> None:
-        ids: dict[str, None] = {}
-        for sent in batch:
-            sent.over = True
-            ids[sent.correlation_id] = None
+    def _end_of_send(self) -> _Sent | None:
+        sent, self._last, self._sending = self._last, None, None
+        return sent
+
+    def _set_aside(self, sent: _Sent) -> None:
+        """Fermion spoke of another execution since ``sent`` was handed, which does not say that it arrived."""
+        if sent.failed:
+            self._failed[sent.correlation_id] = None
+        else:
+            self._recent.pop(sent.correlation_id, None)  # the order is that of the instants
+            self._recent[sent.correlation_id] = sent.at
+
+    def _drop_outlived(self) -> None:
+        """The connection lived long enough after them for these starts to count as arrived, as a result does."""
+        limit = _now() - _PROBATION
+        while self._recent and next(iter(self._recent.values())) <= limit:
+            self._recent.popitem(last=False)
+
+    def next_untold(self) -> tuple[list[str], bool] | None:
+        """Takes the next batch (correlation ids, may have started) the application was not told of."""
+        return self._untold.popleft() if self._untold else None
+
+    @property
+    def untold(self) -> int:
+        """How many batches the application was not told of."""
+        return len(self._untold)
+
+    def _tell(self, correlation_ids: Iterable[str], *, may_have_started: bool) -> None:
+        ids = list(dict.fromkeys(correlation_ids))
         if ids:
-            self._untold.append((list(ids), may_have_started))
+            self._untold.append((ids, may_have_started))
+
+    def _unknown(self) -> list[str]:
+        """The starts handed to the connection that ends now, of which nothing says that they arrived."""
+        self._drop_outlived()
+        return [*self._failed, *self._recent, *(sent.correlation_id for sent in self._sent)]
 
     def _keeps(self, start: _WrittenStart) -> bool:
         """Whether ``start`` is kept: the first ones are, so that they are sent again in their order without a gap."""
@@ -1822,13 +1867,16 @@ class _StartOutbox:
 
     def heard(self, correlation_id: str) -> None:
         """Fermion said something about an execution: it accepted the connection, and that execution must not start again.
-        It is no longer possible that fermion refused the connection: a start whose send failed will not be sent again."""
-        if self._last is not None and self._last.correlation_id == correlation_id:
-            self._last.over = True
+        Of the other starts it says nothing: the last ones, and those whose send failed, may still be lost with the connection."""
         for sent in self._sent:
-            sent.forgotten = True
-        self._tell([s for s in self._sent if s.failed and s.correlation_id != correlation_id], may_have_started=True)
-        self._forget()
+            self._set_aside(sent)
+        if self._last is not None:
+            self._last.forgotten = True
+            self._last.over = self._last.over or self._last.correlation_id == correlation_id
+        self._failed.pop(correlation_id, None)
+        self._recent.pop(correlation_id, None)
+        self._drop_outlived()
+        self._follow_no_more()
         for start in [s for s in self.waiting if s.correlation_id == correlation_id]:
             self.waiting.remove(start)
             log.warning(
@@ -1849,11 +1897,13 @@ class _StartOutbox:
                 self._beyond.count,
                 self._beyond,
             )
-        self._tell(self._sent[len(self._followed) :], may_have_started=False)  # the first ones are those followed
+        beyond = self._sent[len(self._followed) :]  # the first ones are those followed
+        self._tell((sent.correlation_id for sent in beyond), may_have_started=False)
         self._forget()
 
     def lost(self) -> None:
-        """The connection ended in any other way: names the starts followed, once."""
+        """The connection ended in any other way: names the starts followed, once. The application is also told of those that
+        left just before fermion's last word, or whose send failed."""
         if self._names.count:
             log.warning(
                 "fermion-node=start-unknown count=%d correlationIds=%s: their connection ended, fermion may have started them;"
@@ -1861,7 +1911,7 @@ class _StartOutbox:
                 self._names.count,
                 self._names,
             )
-        self._tell(self._sent, may_have_started=True)
+        self._tell(self._unknown(), may_have_started=True)
         self._forget()
 
     def stopped(self, node: str) -> None:
@@ -1874,17 +1924,24 @@ class _StartOutbox:
                 self._names.count,
                 self._names,
             )
-        unknown = list(self._sent)
+        unknown = self._unknown()
         if self._last is not None and not self._last.over:
-            unknown.append(self._last)  # also when fermion spoke of another execution during its send, which the stop makes fail
-        followed = {sent.correlation_id for sent in unknown}
+            unknown.append(self._last.correlation_id)  # fermion may have spoken during its send, which the stop makes fail
+            self._last.over = True
         self._tell(unknown, may_have_started=True)
         left = [s for s in self.waiting if s not in self._given_up]
         self._given_up.update(left)
-        self._tell([_Sent(s.correlation_id) for s in left if s.correlation_id not in followed], may_have_started=False)
+        told = set(unknown)
+        self._tell((s.correlation_id for s in left if s.correlation_id not in told), may_have_started=False)
         self._forget()
 
     def _forget(self) -> None:
+        """The connection ended."""
+        self._failed = {}
+        self._recent = OrderedDict()
+        self._follow_no_more()
+
+    def _follow_no_more(self) -> None:
         self._followed = []
         self._sent = []
         self._names = _Names()
@@ -2002,13 +2059,15 @@ class FermionNode:
         """Callback (correlation ids, may have started) of the submitted workflows of which fermion will say nothing more that
         this node can rely on; a function or a coroutine function, ``None`` takes it away.
 
-        Called once per batch, each id once in it: with ``True`` when the connection ended, or the node stopped, after the starts
-        were given to the network (look for their executions before submitting them again); with ``False`` when they did not start
-        (the node stopped while they waited, or fermion refused their connection and more had been sent than are kept). Never for
-        a start that fermion answered for, that the node sends again itself, or that :meth:`start_workflow` refused.
+        Called once per batch, each id once in it, when a connection has ended or the node stops, never while the connection
+        lives. With ``True``, the starts were given to the network and nothing says that they arrived (look for their executions
+        before submitting them again): those sent since fermion's last word or in the last 10 s, and those whose send failed.
+        With ``False``, they did not start (the node stopped while they waited, or fermion refused their connection and more had
+        been sent than are kept). Never for a start that fermion answered for, that the node sends again itself, or that
+        :meth:`start_workflow` refused.
 
-        What it raises is logged and goes no further. The node waits for it before it goes on (reads, reconnects, ends its
-        stop): keep it short."""
+        What it raises is logged and goes no further. The node waits for it before it reconnects, and :meth:`stop`
+        for 5 s at most, then cancels it (a plain function cannot be): keep it short."""
         self._on_start_unknown = callback
 
     def hello(self) -> Hello:
@@ -2096,6 +2155,7 @@ class FermionNode:
         """Sends a start, bounded, and notes when its last byte is given to the connection: from there on it may have arrived,
         even when this fails. No ping confirms it: fermion answers nothing for a start it took."""
         whole = False
+        self._starts.sending(start)
         try:
             async with asyncio.timeout(self._send_timeout):
                 await _finish(ws)  # its turn: a frame is written as soon as its send begins
@@ -2110,10 +2170,11 @@ class FermionNode:
                     await ws.send(start.frame)
                     self._starts.handed(start)
             whole = True
-            self._starts.left()
         finally:
-            if not whole:  # cancelled included
-                self._starts.failed(start)
+            if whole:
+                self._starts.left()
+            else:  # cancelled included
+                self._starts.failed()
             if start.long:
                 self._results.other_long_sent()
 
@@ -2146,7 +2207,7 @@ class FermionNode:
         if self._starts.waiting:
             log.warning("fermion-node=shutdown node=%s pending=%d not submitted", node, len(self._starts.waiting))
         self._starts.stopped(node)
-        await self._tell_starts()
+        await self._tell_starts_at_stop(node)
         if self._results.waiting:
             log.warning("fermion-node=shutdown node=%s results=%d not delivered", node, self._results.waiting)
         if self._results.unsettled:
@@ -2186,8 +2247,21 @@ class FermionNode:
 
     async def _tell_starts(self) -> None:
         """Tells the application of the starts whose outcome is not known. Never under the lock: it may submit others."""
-        for correlation_ids, may_have_started in self._starts.take_untold():
-            await _call(self._on_start_unknown, correlation_ids, may_have_started)
+        while (batch := self._starts.next_untold()) is not None:  # one at a time: a stop that is cut leaves the others
+            await _call(self._on_start_unknown, *batch)
+
+    async def _tell_starts_at_stop(self, node: str) -> None:
+        try:
+            async with asyncio.timeout(_TELL_AT_STOP):
+                await self._tell_starts()
+        except TimeoutError:
+            log.warning(
+                "fermion-node=shutdown node=%s start-unknown batches=%d not told: the callback still ran after %s s, it was"
+                " cancelled",
+                node,
+                self._starts.untold,
+                _TELL_AT_STOP,
+            )
 
     async def _session(self, ws: Any) -> None:
         """``auth`` and ``hello``, then, in this order, the results that waited, the queued starts, one heartbeat per task still
@@ -2256,7 +2330,6 @@ class FermionNode:
 
     async def _receive(self, raw: str | bytes, ws: Any) -> None:
         msg = await self._heed(raw)
-        await self._tell_starts()
         match msg:
             case None:
                 return

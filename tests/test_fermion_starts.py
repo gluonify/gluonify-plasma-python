@@ -762,14 +762,17 @@ def test_each_queued_start_is_tried_once_per_replay() -> None:
 
 
 def test_a_start_leaves_the_queue_when_it_is_handed_over_and_can_be_again_after_a_refusal() -> None:
-    outbox = fermion._StartOutbox(5)
-    start = fermion._WrittenStart("s1", "{}")
-    outbox.queue(start)
-    for _ in range(3):
-        outbox.handed(start)
-        assert outbox.waiting == []
-        outbox.refused()
-        assert outbox.waiting == [start]
+    async def scenario() -> None:
+        outbox = fermion._StartOutbox(5)
+        start = fermion._WrittenStart("s1", "{}")
+        outbox.queue(start)
+        for _ in range(3):
+            outbox.handed(start)
+            assert outbox.waiting == []
+            outbox.refused()
+            assert outbox.waiting == [start]
+
+    play(scenario)
 
 
 def test_a_long_start_is_no_more_followed_by_a_ping_than_before() -> None:

@@ -135,21 +135,165 @@ def test_a_start_answered_for_during_its_send_is_not_told() -> None:
     play(scenario)
 
 
-def test_a_start_whose_send_failed_is_told_when_fermion_speaks_of_another_execution() -> None:
-    """Fermion did not refuse the connection, so the node will not send it again; without this nobody would be told."""
+def test_a_start_whose_send_failed_is_told_at_the_end_of_the_connection_and_not_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the connection lives it may still arrive: an application that looked, and submitted it again, sent two."""
+    monkeypatch.setattr(fermion, "_PROBATION", 0.0)  # however long ago its send failed
 
+    async def scenario() -> None:
+        first, last = Peer(stalls=lambda frame: isinstance(frame, Start)), Peer()
+        async with serving(first, last, config=FermionClientConfig(send_timeout=0.05)) as node:
+            told = listening(node)
+            await submit(node, "s1")
+            await heard(node, first)
+            await heard(node, first)
+            assert told == [], "it may be in the buffers"
+            first.end("cut")
+            await settled(node, last)
+            assert told == [(["s1"], True)]
+        assert told == [(["s1"], True)]
+
+    play(scenario)
+
+
+@pytest.mark.parametrize("ending", ["cut", "close", "CONNECTION_ENDED", None, "stop"])
+def test_a_start_sent_just_before_a_word_of_fermion_and_lost_is_told(ending: str | None) -> None:
+    """That word says nothing of it: nobody was told."""
+
+    async def scenario() -> None:
+        first, last = Peer(), Peer()
+        async with serving(first, last) as node:
+            told = listening(node)
+            await submit(node, "s1")
+            await heard(node, first)
+            await submit(node, "s2")
+            assert told == []
+            if ending == "stop":
+                await node.stop()
+            else:
+                first.end(ending)
+                await settled(node, last)
+            assert told == [(["s1", "s2"], True)]
+        assert told == [(["s1", "s2"], True)]
+
+    play(scenario)
+
+
+def test_a_start_the_connection_outlived_is_not_told_once_fermion_spoke(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fermion, "_PROBATION", 0.1)
+
+    async def scenario() -> None:
+        first, last = Peer(), Peer()
+        async with serving(first, last) as node:
+            told = listening(node)
+            await submit(node, "s1")
+            await heard(node, first)
+            await asyncio.sleep(0.15)
+            await submit(node, "s2")
+            await heard(node, first)
+            first.end("cut")
+            await settled(node, last)
+            assert told == [(["s2"], True)]
+
+    play(scenario)
+
+
+def test_the_age_of_a_start_is_judged_when_the_connection_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(fermion, "_now", lambda: clock[0])
+
+    def sent(outbox: fermion._StartOutbox, name: str) -> None:
+        start = fermion._WrittenStart(name, "{}")
+        outbox.sending(start)
+        outbox.handed(start)
+        outbox.left()
+
+    for end in (9.0, 12.0, 19.0):
+        clock[0] = 0.0
+        outbox = fermion._StartOutbox(10)
+        sent(outbox, "s1")
+        sent(outbox, "s2")
+        outbox.heard("c-other")
+        clock[0] = 8.0
+        sent(outbox, "s1")  # the same id, submitted again
+        outbox.heard("c-other")
+        clock[0] = end
+        outbox.lost()
+        batch = outbox.next_untold()
+        assert batch == {9.0: (["s2", "s1"], True), 12.0: (["s1"], True), 19.0: None}[end]
+
+
+def test_a_start_answered_for_during_a_send_that_ends_well_is_not_told() -> None:
+    class AnswersMeanwhile(Peer):
+        async def send(self, message: str) -> None:
+            if '"t":"start"' in message:
+                self.says({"t": "done", "correlationId": "s1", "payload": {}})
+                await asyncio.sleep(0.02)
+            await super().send(message)
+
+    async def scenario() -> None:
+        first, last = AnswersMeanwhile(), Peer()
+        async with serving(first, last) as node:
+            told = listening(node)
+            await submit(node, "s1")
+            first.end("cut")
+            await settled(node, last)
+        assert told == []
+
+    play(scenario)
+
+
+def test_a_start_fermion_answers_for_after_another_word_is_not_told() -> None:
     async def scenario() -> None:
         first, last = Raises(), Peer()
         async with serving(first, last) as node:
             told = listening(node)
             await submit(node, "s1")
-            assert told == [], "a refused sign-in may still come: it would be sent again"
             await heard(node, first)
-            assert told == [(["s1"], True)]
+            first.says({"t": "done", "correlationId": "s1", "payload": {}})
             await heard(node, first)
             first.end("cut")
             await settled(node, last)
-        assert told == [(["s1"], True)]
+            await submit(node, "s2")
+            await heard(node, last)
+            last.says({"t": "done", "correlationId": "s2", "payload": {}})
+            await heard(node, last)
+        assert told == []
+
+    play(scenario)
+
+
+def test_what_a_connection_told_is_not_told_again_by_the_next_one() -> None:
+    async def scenario() -> None:
+        first, second, last = Peer(), Peer(), Peer()
+        async with serving(first, second, last) as node:
+            told = listening(node)
+            await submit(node, "s1")
+            await heard(node, first)
+            first.end("SIGN_IN_REFUSED")  # after a word: it cannot be, and says that nothing was applied
+            await settled(node, second)
+            second.end("cut")
+            await settled(node, last)
+        assert told == []
+
+    play(scenario)
+
+
+def test_a_long_start_given_up_that_left_whole_is_as_any_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its last byte left after its send was given up: nothing is under way any more, and the connection outlived it."""
+    monkeypatch.setattr(fermion, "_PROBATION", 0.0)
+
+    async def scenario() -> None:
+        outbox = fermion._StartOutbox(10)
+        long, other = fermion._WrittenStart("s1", "{}"), fermion._WrittenStart("s2", "{}")
+        outbox.sending(long)
+        outbox.failed()  # not handed
+        outbox.queue(long)
+        outbox.handed(long)
+        outbox.sending(other)
+        outbox.failed()  # not handed either
+        outbox.heard("c-other")
+        outbox.stopped("n")
+        assert outbox.next_untold() is None
 
     play(scenario)
 
@@ -178,7 +322,8 @@ def test_a_refused_sign_in_tells_only_the_starts_it_lost_which_did_not_start(pee
             await settled(node, last)
             assert (told, starts(last)) == ([(["s3", "s4"], False)], ["s1", "s2"])
             await heard(node, last)
-        assert len(told) == 1
+            assert len(told) == 1
+        assert told[1:] == [(["s1", "s2"], True)], "sent again just before the stop, which ends that connection"
 
     play(scenario)
 
@@ -310,8 +455,9 @@ def test_a_stop_just_after_a_refused_sign_in_tells_that_nothing_started() -> Non
     play(scenario)
 
 
-def test_a_start_given_up_by_its_caller_after_fermion_spoke_is_told() -> None:
-    """Its send was under way when fermion spoke of another execution, and did not end well: it is no longer followed."""
+def test_a_start_given_up_by_its_caller_after_fermion_spoke_is_told_at_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its send was under way when fermion spoke of another execution, and did not end well."""
+    monkeypatch.setattr(fermion, "_PROBATION", 0.0)
 
     async def scenario() -> None:
         first, last = Peer(stalls=lambda frame: isinstance(frame, Start)), Peer()
@@ -320,11 +466,116 @@ def test_a_start_given_up_by_its_caller_after_fermion_spoke_is_told() -> None:
             submitting = asyncio.create_task(node.start_workflow("w", "s1"))
             await asyncio.sleep(0.02)
             await heard(node, first)
-            assert told == []
             submitting.cancel()
             await asyncio.gather(submitting, return_exceptions=True)
             await heard(node, first)
+            assert told == []
+            first.end("cut")
+            await settled(node, last)
             assert told == [(["s1"], True)]
+
+    play(scenario)
+
+
+def test_a_send_that_ends_well_after_fermion_spoke_counts_from_its_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fermion, "_PROBATION", 0.2)
+    go = asyncio.Event()
+
+    class Slow(Peer):
+        async def send(self, message: str) -> None:
+            if '"t":"start"' in message:
+                await go.wait()
+            await super().send(message)
+
+    async def scenario() -> None:
+        first, last = Slow(), Peer()
+        async with serving(first, last) as node:
+            told = listening(node)
+            submitting = asyncio.create_task(node.start_workflow("w", "s1"))
+            await asyncio.sleep(0.02)
+            await heard(node, first)
+            await asyncio.sleep(0.25)
+            go.set()
+            await submitting
+            first.end("cut")
+            await settled(node, last)
+            assert told == [(["s1"], True)]
+
+    play(scenario)
+
+
+def test_a_callback_that_never_ends_does_not_hold_the_stop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(fermion, "_TELL_AT_STOP", 0.05)
+    told: Told = []
+
+    async def stuck(ids: Sequence[str], may_have_started: bool) -> None:
+        told.append((list(ids), may_have_started))
+        if len(told) == 1:
+            await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        peer = Peer()
+        async with serving(peer) as node:
+            node.on_start_unknown(stuck)
+            await submit(node, "s1")
+            node._starts.waiting.append(fermion._WrittenStart("s2", "{}"))
+            await asyncio.wait_for(node.stop(), 2)
+            assert told == [(["s1"], True)]
+            await node.stop()
+            assert told == [(["s1"], True), (["s2"], False)], "another stop tells the rest"
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    cut = [r.getMessage() for r in caplog.records if "start-unknown" in r.getMessage()]
+    assert cut == [
+        "fermion-node=shutdown node=a-0 start-unknown batches=1 not told: the callback still ran after 0.05 s, it was cancelled"
+    ]
+
+
+def test_a_stop_that_is_cut_leaves_what_follows_to_the_next_one() -> None:
+    told: Told = []
+
+    async def slow(ids: Sequence[str], may_have_started: bool) -> None:
+        told.append((list(ids), may_have_started))
+        await asyncio.sleep(0.1)
+
+    async def scenario() -> None:
+        peer = Peer()
+        async with serving(peer) as node:
+            node.on_start_unknown(slow)
+            await submit(node, "s1")
+            node._starts.waiting.append(fermion._WrittenStart("s2", "{}"))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(node.stop(), 0.05)
+            await node.stop()
+        assert told == [(["s1"], True), (["s2"], False)]
+
+    play(scenario)
+
+
+def test_what_did_not_start_finds_the_queue_full_in_the_callback_when_the_count_was_the_limit() -> None:
+    """Those kept have just filled it: the README says to wait."""
+    refused: list[str] = []
+
+    async def scenario() -> None:
+        first, last = Peer(), Peer()
+        async with serving(first, last, queue_size=2) as node:
+
+            async def again(ids: Sequence[str], may_have_started: bool) -> None:
+                try:
+                    await node.start_workflow("w", ids[0])
+                except fermion.FermionQueueFullError:
+                    refused.extend(ids)
+
+            node.on_start_unknown(again)
+            await submit(node, "s1", "s2", "s3")
+            first.end("SIGN_IN_REFUSED")
+            await settled(node, last)
+            assert (refused, node.pending_count) == (["s3"], 0)
+            await submit(node, *refused)
+            assert starts(last) == ["s1", "s2", "s3"]
 
     play(scenario)
 
