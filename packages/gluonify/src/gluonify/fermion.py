@@ -891,7 +891,9 @@ def _websockets_connect(url: str) -> Any:
     return connect(
         url,
         max_size=_MAX_MESSAGE_BYTES,
-        ping_interval=20,
+        ping_interval=_PING_INTERVAL,
+        ping_timeout=_PING_TIMEOUT,
+        close_timeout=_CLOSE_WAIT,
         create_connection=FramedConnection,
         logger=_AboveDebug(logging.getLogger("websockets.client"), {}),
         **options,
@@ -952,6 +954,22 @@ _LOSSES_APART = 3600.0
 _PROBATION = 10.0
 """How long, in seconds, the connection must live after the answer to its ping for a long result to count as delivered."""
 
+_PING_INTERVAL = 20.0
+"""How often, in seconds, the default connection pings its peer."""
+
+_PING_TIMEOUT = 20.0
+"""How long, in seconds, it waits for the answer before it gives the connection up."""
+
+_CLOSE_WAIT = 10.0
+"""How long, in seconds, it then waits for the peer to close too."""
+
+_NOTICE_MARGIN = 5.0
+"""Added to these three: how much later than that the node may see the end."""
+
+_UNWATCHED = 960.0
+"""How long, in seconds, a connection without one of these bounds may take to be given up: what Linux's TCP takes, about 15
+minutes."""
+
 _TELL_AT_STOP = 5.0
 """How long, in seconds, a stop waits for the callback told of the starts left, as the Java client does."""
 
@@ -986,6 +1004,18 @@ async def _write(ws: Any, frame: str, msg: FermionMsg) -> None:
     await _finish(ws)
     _trace("out", frame, msg)
     await ws.send(frame)
+
+
+def _noticed_after(ws: Any) -> float:
+    """How long, in seconds, a network that carries nothing any more may go unseen on ``ws``: what was sent meanwhile is lost,
+    even when a frame of the peer came after it. Read from the connection, so that it follows its settings; one that does not
+    tell them is taken for the default one."""
+    bounds = (
+        getattr(ws, "ping_interval", _PING_INTERVAL),
+        getattr(ws, "ping_timeout", _PING_TIMEOUT),
+        getattr(ws, "close_timeout", _CLOSE_WAIT),
+    )
+    return _UNWATCHED if None in bounds else float(sum(bounds)) + _NOTICE_MARGIN
 
 
 async def _close(ws: Any) -> None:
@@ -1773,6 +1803,8 @@ class _StartOutbox:
         self._given_up: set[_WrittenStart] = set()
         """Those still waiting of which the application was told at the stop."""
         self._untold: deque[tuple[list[str], bool]] = deque()
+        self.window = _noticed_after(None)
+        """How long, in seconds, the connection held now must live after a start for it to count as arrived."""
         self.queued = asyncio.Event()
         """Set when a start waits that the connection held now may take."""
 
@@ -1835,8 +1867,8 @@ class _StartOutbox:
             self._recent[sent.correlation_id] = sent.at
 
     def _drop_outlived(self) -> None:
-        """The connection lived long enough after them for these starts to count as arrived, as a result does."""
-        limit = _now() - _PROBATION
+        """The connection lived long enough after these starts to count them as arrived: a dead network would have ended it."""
+        limit = _now() - self.window
         while self._recent and next(iter(self._recent.values())) <= limit:
             self._recent.popitem(last=False)
 
@@ -2007,6 +2039,7 @@ class FermionNode:
         self._lock = asyncio.Lock()
         self._running: dict[str, _Running] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._telling: set[asyncio.Task[None]] = set()
         self._stop = asyncio.Event()
         self._results = _ResultOutbox(
             lambda: self._ws, self._stop.is_set, settings.result_queue_size, settings.result_queue_bytes, settings.send_timeout
@@ -2061,13 +2094,14 @@ class FermionNode:
 
         Called once per batch, each id once in it, when a connection has ended or the node stops, never while the connection
         lives. With ``True``, the starts were given to the network and nothing says that they arrived (look for their executions
-        before submitting them again): those sent since fermion's last word or in the last 10 s, and those whose send failed.
+        before submitting them again): those sent since fermion's last word or in the last 55 s (see the README), and those
+        whose send failed.
         With ``False``, they did not start (the node stopped while they waited, or fermion refused their connection and more had
         been sent than are kept). Never for a start that fermion answered for, that the node sends again itself, or that
         :meth:`start_workflow` refused.
 
         What it raises is logged and goes no further. The node waits for it before it reconnects, and :meth:`stop`
-        for 5 s at most, then cancels it (a plain function cannot be): keep it short."""
+        for 5 s at most, then cancels it (a plain function cannot be) and tells no other batch: keep it short."""
         self._on_start_unknown = callback
 
     def hello(self) -> Hello:
@@ -2251,13 +2285,21 @@ class FermionNode:
             await _call(self._on_start_unknown, *batch)
 
     async def _tell_starts_at_stop(self, node: str) -> None:
-        try:
-            async with asyncio.timeout(_TELL_AT_STOP):
-                await self._tell_starts()
-        except TimeoutError:
+        """The same, for :data:`_TELL_AT_STOP` at most whatever the callback does of its cancellation: it runs in a task of its
+        own, which is not waited for any longer."""
+        deadline, cut = _now() + _TELL_AT_STOP, False
+        while (left := deadline - _now()) > 0 and (batch := self._starts.next_untold()) is not None:
+            telling = asyncio.create_task(_call(self._on_start_unknown, *batch))
+            self._telling.add(telling)
+            telling.add_done_callback(self._telling.discard)
+            try:
+                _, late = await asyncio.wait({telling}, timeout=left)
+            finally:
+                telling.cancel()  # also when the stop itself is cut; nothing for one that ended
+            cut = bool(late)
+        if cut or self._starts.untold:
             log.warning(
-                "fermion-node=shutdown node=%s start-unknown batches=%d not told: the callback still ran after %s s, it was"
-                " cancelled",
+                "fermion-node=shutdown node=%s start-unknown batches=%d not told: the callback took more than %s s",
                 node,
                 self._starts.untold,
                 _TELL_AT_STOP,
@@ -2271,6 +2313,7 @@ class FermionNode:
         if not token:
             raise RuntimeError("no fermion token")
         async with self._lock:
+            self._starts.window = _noticed_after(ws)
             await self._send_on(ws, Auth(token))
             await self._send_on(ws, self.hello())
             if self._stop.is_set():

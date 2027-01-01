@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Sequence
 from typing import Any
 
 import pytest
 from test_fermion import links
-from test_fermion_frames import play, until
+from test_fermion_frames import Answers, StrictServer, play, running, until
 from test_fermion_results import Peer, heard, serving, settled
+from websockets.asyncio.client import connect
 
 from gluonify import fermion
+from gluonify._frames import FramedConnection
 from gluonify.fermion import FermionClientConfig, FermionNode, FermionStoppedError, Start
 
 Told = list[tuple[list[str], bool]]
@@ -137,7 +140,7 @@ def test_a_start_answered_for_during_its_send_is_not_told() -> None:
 
 def test_a_start_whose_send_failed_is_told_at_the_end_of_the_connection_and_not_before(monkeypatch: pytest.MonkeyPatch) -> None:
     """While the connection lives it may still arrive: an application that looked, and submitted it again, sent two."""
-    monkeypatch.setattr(fermion, "_PROBATION", 0.0)  # however long ago its send failed
+    monkeypatch.setattr(fermion, "_noticed_after", lambda _ws: 0.0, raising=False)  # however long ago its send failed
 
     async def scenario() -> None:
         first, last = Peer(stalls=lambda frame: isinstance(frame, Start)), Peer()
@@ -179,7 +182,7 @@ def test_a_start_sent_just_before_a_word_of_fermion_and_lost_is_told(ending: str
 
 
 def test_a_start_the_connection_outlived_is_not_told_once_fermion_spoke(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fermion, "_PROBATION", 0.1)
+    monkeypatch.setattr(fermion, "_noticed_after", lambda _ws: 0.1, raising=False)
 
     async def scenario() -> None:
         first, last = Peer(), Peer()
@@ -197,6 +200,60 @@ def test_a_start_the_connection_outlived_is_not_told_once_fermion_spoke(monkeypa
     play(scenario)
 
 
+def test_a_start_lost_before_the_library_saw_that_the_network_was_dead_is_told(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fermion still speaks, and reads nothing any more: the connection is given up when its pings are not answered."""
+    monkeypatch.setattr(fermion, "_PROBATION", 0.05)
+
+    def connector(url: str) -> Any:
+        return connect(url, ping_interval=0.3, ping_timeout=0.3, close_timeout=0.1, create_connection=FramedConnection)
+
+    async def scenario() -> None:
+        server = StrictServer(None)
+        async with server.listening() as url:
+            node = FermionNode(url, "a", "0", lambda: "t", connector=connector, heartbeat_interval=0)
+            told = listening(node)
+            running = asyncio.create_task(node.run())
+            await until(lambda: len(server.messages) == 2, "the hello")
+            server.connections[0].transport.pause_reading()
+            await submit(node, "s1")
+            read: list[Any] = []
+            node.on_error(lambda *error: read.append(error))
+            await server.connections[0].send('{"t":"error","correlationId":"c-other","message":"inactive"}')
+            await until(lambda: bool(read), "the word of fermion")
+            await until(lambda: not node.connected, "the end")
+            await until(lambda: bool(told), "the callback")
+            assert (told, server.of(Start)) == ([(["s1"], True)], [])
+            assert node._starts.window == pytest.approx(0.3 + 0.3 + 0.1 + 5)
+            await node.stop()
+            await asyncio.wait_for(running, 2)
+            server.connections[0].transport.abort()
+
+    play(scenario)
+
+
+@pytest.mark.parametrize(
+    ("interval", "timeout", "close", "window"),
+    [(20, 20, 10, 55), (60, 30, 10, 105), (None, 20, 10, 960), (20, None, 10, 960), (20, 20, None, 960)],
+)
+def test_the_window_of_the_starts_follows_the_settings_of_the_connection(
+    interval: float | None, timeout: float | None, close: float | None, window: float
+) -> None:
+    class Settings:
+        ping_interval = interval
+        ping_timeout = timeout
+        close_timeout = close
+
+    assert fermion._noticed_after(Settings()) == window
+
+
+def test_the_window_of_the_starts_on_the_default_connection_and_on_one_that_does_not_tell() -> None:
+    async def scenario() -> None:
+        async with StrictServer().listening() as url, running(url, Answers()) as node:
+            assert node._starts.window == fermion._noticed_after(object()) == 55
+
+    play(scenario)
+
+
 def test_the_age_of_a_start_is_judged_when_the_connection_ends(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = [0.0]
     monkeypatch.setattr(fermion, "_now", lambda: clock[0])
@@ -210,6 +267,7 @@ def test_the_age_of_a_start_is_judged_when_the_connection_ends(monkeypatch: pyte
     for end in (9.0, 12.0, 19.0):
         clock[0] = 0.0
         outbox = fermion._StartOutbox(10)
+        outbox.window = 10.0
         sent(outbox, "s1")
         sent(outbox, "s2")
         outbox.heard("c-other")
@@ -280,10 +338,11 @@ def test_what_a_connection_told_is_not_told_again_by_the_next_one() -> None:
 
 def test_a_long_start_given_up_that_left_whole_is_as_any_other(monkeypatch: pytest.MonkeyPatch) -> None:
     """Its last byte left after its send was given up: nothing is under way any more, and the connection outlived it."""
-    monkeypatch.setattr(fermion, "_PROBATION", 0.0)
+    monkeypatch.setattr(fermion, "_noticed_after", lambda _ws: 0.0, raising=False)
 
     async def scenario() -> None:
         outbox = fermion._StartOutbox(10)
+        outbox.window = 0.0
         long, other = fermion._WrittenStart("s1", "{}"), fermion._WrittenStart("s2", "{}")
         outbox.sending(long)
         outbox.failed()  # not handed
@@ -457,7 +516,7 @@ def test_a_stop_just_after_a_refused_sign_in_tells_that_nothing_started() -> Non
 
 def test_a_start_given_up_by_its_caller_after_fermion_spoke_is_told_at_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
     """Its send was under way when fermion spoke of another execution, and did not end well."""
-    monkeypatch.setattr(fermion, "_PROBATION", 0.0)
+    monkeypatch.setattr(fermion, "_noticed_after", lambda _ws: 0.0, raising=False)
 
     async def scenario() -> None:
         first, last = Peer(stalls=lambda frame: isinstance(frame, Start)), Peer()
@@ -478,7 +537,7 @@ def test_a_start_given_up_by_its_caller_after_fermion_spoke_is_told_at_the_end(m
 
 
 def test_a_send_that_ends_well_after_fermion_spoke_counts_from_its_end(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fermion, "_PROBATION", 0.2)
+    monkeypatch.setattr(fermion, "_noticed_after", lambda _ws: 0.2, raising=False)
     go = asyncio.Event()
 
     class Slow(Peer):
@@ -523,15 +582,108 @@ def test_a_callback_that_never_ends_does_not_hold_the_stop(
             node._starts.waiting.append(fermion._WrittenStart("s2", "{}"))
             await asyncio.wait_for(node.stop(), 2)
             assert told == [(["s1"], True)]
+            await until(lambda: not node._telling, "the end of the callback, which was cancelled")
             await node.stop()
             assert told == [(["s1"], True), (["s2"], False)], "another stop tells the rest"
 
     with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
         play(scenario)
     cut = [r.getMessage() for r in caplog.records if "start-unknown" in r.getMessage()]
-    assert cut == [
-        "fermion-node=shutdown node=a-0 start-unknown batches=1 not told: the callback still ran after 0.05 s, it was cancelled"
-    ]
+    assert cut == ["fermion-node=shutdown node=a-0 start-unknown batches=1 not told: the callback took more than 0.05 s"]
+
+
+@pytest.mark.parametrize("does", ["returns", "raises", "goes on"])
+def test_a_callback_that_catches_the_cancel_does_not_hold_the_stop_either(
+    does: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(fermion, "_TELL_AT_STOP", 0.05)
+    told: Told = []
+    release = asyncio.Event()
+
+    async def stubborn(ids: Sequence[str], may_have_started: bool) -> None:
+        told.append((list(ids), may_have_started))
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            if does == "raises":
+                raise RuntimeError("mine") from None
+            if does == "goes on":
+                await release.wait()
+
+    async def scenario() -> None:
+        peer = Peer()
+        async with serving(peer) as node:
+            node.on_start_unknown(stubborn)
+            await submit(node, "s1")
+            node._starts.waiting.append(fermion._WrittenStart("s2", "{}"))
+            stopping = asyncio.create_task(node.stop())
+            done, _ = await asyncio.wait({stopping}, timeout=1)
+            release.set()
+            await stopping
+            assert done == {stopping}
+            assert told == [(["s1"], True)]
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [r.getMessage() for r in caplog.records if "start-unknown batches=1 not told" in r.getMessage()]
+
+
+def test_a_callback_cut_on_the_last_batch_is_named_too(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(fermion, "_TELL_AT_STOP", 0.05)
+
+    async def stuck(ids: Sequence[str], may_have_started: bool) -> None:
+        await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        async with serving(Peer()) as node:
+            node.on_start_unknown(stuck)
+            await submit(node, "s1")
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+    assert [r.getMessage() for r in caplog.records if "start-unknown batches=0 not told" in r.getMessage()]
+
+
+def test_a_plain_function_that_takes_too_long_is_not_told_of_the_next_batch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(fermion, "_TELL_AT_STOP", 0.05)
+    told: Told = []
+
+    def blocks(ids: Sequence[str], may_have_started: bool) -> None:
+        told.append((list(ids), may_have_started))
+        time.sleep(0.1)
+
+    async def scenario() -> None:
+        peer = Peer()
+        async with serving(peer) as node:
+            node.on_start_unknown(blocks)
+            await submit(node, "s1")
+            node._starts.waiting.append(fermion._WrittenStart("s2", "{}"))
+            await node.stop()
+            assert told == [(["s1"], True)]
+            assert [r.getMessage() for r in caplog.records if "start-unknown batches=1 not told" in r.getMessage()]
+
+    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
+        play(scenario)
+
+
+def test_the_callback_may_stop_the_node_at_the_stop() -> None:
+    async def scenario() -> None:
+        peer = Peer()
+        async with serving(peer) as node:
+            told: Told = []
+
+            async def stops(ids: Sequence[str], may_have_started: bool) -> None:
+                await node.stop()
+                told.append((list(ids), may_have_started))
+
+            node.on_start_unknown(stops)
+            await submit(node, "s1")
+            await asyncio.wait_for(node.stop(), 2)
+            assert told == [(["s1"], True)]
+
+    play(scenario)
 
 
 def test_a_stop_that_is_cut_leaves_what_follows_to_the_next_one() -> None:
