@@ -17,7 +17,7 @@ from websockets.protocol import State
 
 from gluonify import fermion
 from gluonify._frames import FramedConnection
-from gluonify.fermion import FermionClientConfig, FermionNode, FermionQueueFullError, Result, Start, to_json
+from gluonify.fermion import FermionClientConfig, FermionNode, FermionQueueFullError, FermionStoppedError, Result, Start, to_json
 
 ENDINGS = ["cut", "close", "CONNECTION_ENDED", "UNHEARD_OF", None]
 """Every way a connection ends but a refused sign-in; ``None``: an ``error`` without a ``code``."""
@@ -663,18 +663,6 @@ def test_a_long_correlation_id_is_cut_in_the_log(caplog: pytest.LogCaptureFixtur
     assert "é" * 200 + ", " + "y" * 200 + "...:" in named(caplog)[0]
 
 
-def test_a_start_submitted_once_the_node_stops_is_not_said_to_be_queued(caplog: pytest.LogCaptureFixture) -> None:
-    async def scenario() -> None:
-        async with serving(Peer()) as node:
-            pass
-        await node.start_workflow("w", "s1")
-        assert node.pending_count == 0
-
-    with caplog.at_level(logging.WARNING, logger="gluonify.fermion"):
-        play(scenario)
-    assert named(caplog, "s1") == ["fermion-node=shutdown correlationId=s1 start not submitted"]
-
-
 def test_a_start_that_stalls_past_the_stop_is_not_said_to_be_queued(caplog: pytest.LogCaptureFixture) -> None:
     class Turn(Peer):
         """Says that a long message is being sent, until the test ends it."""
@@ -711,12 +699,13 @@ def test_a_start_that_stalls_past_the_stop_is_not_said_to_be_queued(caplog: pyte
             await asyncio.sleep(0.02)
             fermion_.is_open = False
             fermion_.left.set()
-            await asyncio.gather(submitting, stopping)
+            outcomes = await asyncio.gather(submitting, stopping, return_exceptions=True)
+            assert isinstance(outcomes[0], FermionStoppedError)
             assert node.pending_count == 0
 
     with caplog.at_level(logging.INFO, logger="gluonify.fermion"):
         play(scenario)
-    assert named(caplog, "s1") == ["fermion-node=shutdown correlationId=s1 start not submitted"]
+    assert named(caplog, "s1") == []
 
 
 # ----- what would never end, or be judged with the wrong connection -----
